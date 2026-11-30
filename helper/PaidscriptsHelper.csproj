@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Paidscripts Helper: one place to sign in, and to set up the players you use.
+       Build the single .exe with build-helper.bat (or the dotnet publish line in it). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>PaidscriptsHelper</AssemblyName>
+    <RootNamespace>Paidscripts.Helper</RootNamespace>
+    <Version>0.5.0</Version>
+    <ApplicationIcon>assets\app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+    <PackageReference Include="winfsp.net" Version="2.2.26323" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4258.31" />
+    <ProjectReference Include="..\csharp\Paidscripts.Funlock\Paidscripts.Funlock.csproj" />
+    <!-- The MultiFunPlayer plugin travels inside the .exe, so "Set up" needs nothing else. -->
+    <EmbeddedResource Include="..\multifunplayer\Paidscripts.cs" LogicalName="Paidscripts.cs" />
+    <EmbeddedResource Include="assets\brand.png" LogicalName="brand.png" />
+    <EmbeddedResource Include="assets\Outfit-600.ttf" LogicalName="Outfit-600.ttf" />
+  </ItemGroup>
+</Project>

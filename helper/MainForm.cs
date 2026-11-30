@@ -1,0 +1,806 @@
+// The Paidscripts Helper window. Windows Forms built in code (no designer files),
+// styled like the website (see Theme.cs).
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Paidscripts.Funlock;
+
+namespace Paidscripts.Helper
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            using var single = new Mutex(true, "Paidscripts.Helper.SingleInstance", out var first);
+            if (!first)
+            {
+                if (!args.Contains("--tray"))
+                    MessageBox.Show("The Paidscripts Helper is already open. Look for it in the taskbar, or the Paidscripts icon by the clock.", "Paidscripts Helper");
+                return;
+            }
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.AddMessageFilter(new WheelToPage());
+            Application.Run(new MainForm(args.Contains("--tray")));
+        }
+    }
+
+    public sealed partial class MainForm : Form
+    {
+        readonly PlayerData _data;
+        readonly SharedSettings _settings;
+        CancellationTokenSource _signInCts;
+        bool? _testMode;
+
+        readonly Panel _content = new() { Dock = DockStyle.Fill, BackColor = Theme.Bg };
+        readonly List<(NavItem nav, Control page)> _pages = new();
+        readonly Label _sideWho = Theme.Label("", Theme.Small, Theme.Faint, 180);
+
+        // Sign in
+        readonly Label _who = Theme.Heading(""), _whoDetail = Theme.Label(""), _mode = Theme.Label(""), _signStatus = Theme.Label("", null, Theme.Text);
+        readonly TextBox _name = Theme.Input(220);
+        readonly Label _nameLabel = Inline("EroScripts name");
+        readonly PsButton _signIn = new("Sign in with EroScripts", true), _cancel = new("Cancel"), _signOut = new("Sign out on this PC");
+        readonly NumericUpDown _days = new() { Minimum = 7, Maximum = 30, Value = 30, Width = 64, BackColor = Theme.Panel2, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        readonly FlowLayoutPanel _nameRow = Row();
+
+        // Players
+        readonly ListBox _players = new() { Width = 270, Height = 380, BorderStyle = BorderStyle.None, BackColor = Theme.Panel, ForeColor = Theme.Text, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 46, IntegralHeight = false };
+        readonly Label _playerName = Theme.Heading(""), _playerAbout = Theme.Label("", null, null, 520), _mfpStatus = Theme.Label("", null, Theme.Text, 520);
+        readonly TextBox _mfpPath = Theme.Input(400);
+        readonly PsButton _find = new("Find it for me"), _browse = new("Browse..."), _setUp = new("Set up", true), _remove = new("Remove");
+        readonly FlowLayoutPanel _mfpPanel = Stack();
+
+        // My scripts
+        readonly ListView _list = DarkList();
+        readonly FlowLayoutPanel _pills = Row();
+        readonly Label _listEmpty = Theme.Label("", null, Theme.Muted, 760);
+        readonly PsButton _sync = new("Sync now", true, small: true);
+        readonly Label _syncStatus = Theme.Label("", Theme.Small, Theme.Muted, 760);
+        ScriptFolder _showing;          // null means the Paidscripts library
+        ScriptFolder _unsaved;          // a folder picked on My scripts but not saved
+
+        // Settings: script folders
+        readonly ListView _folders = DarkList();
+        readonly CheckBox _subfolders = new() { Text = "Include subfolders", Checked = true, AutoSize = true, ForeColor = Theme.Text, Margin = new Padding(4, 12, 14, 4) };
+        readonly PsButton _addFolder = new("Add a folder..."), _removeFolder = new("Remove folder");
+
+        // Settings
+        readonly TextBox _site = Theme.Input(380);
+        readonly CheckBox _sharePlays = new() { Text = "Help rank popular scripts", AutoSize = true, ForeColor = Theme.Text, Font = Theme.Bold, Margin = new Padding(0, 2, 0, 6) };
+        readonly Label _playsWaiting = Theme.Label("", Theme.Small, Theme.Faint, 680);
+        readonly ComboBox _want = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 380, FlatStyle = FlatStyle.Flat, BackColor = Theme.Panel2, ForeColor = Theme.Text };
+
+        public MainForm(bool startHidden = false)
+        {
+            Text = "Paidscripts Helper";
+            Font = Theme.Body;
+            BackColor = Theme.Bg;
+            ForeColor = Theme.Text;
+            ClientSize = new Size(1020, 680);
+            MinimumSize = new Size(860, 560);
+            StartPosition = FormStartPosition.CenterScreen;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            _data = new PlayerData(PlayerData.DefaultFolder);
+            _settings = SharedSettings.Load(_data.Root);
+            _settings.HelperPath = Application.ExecutablePath;
+            _settings.Save(_data.Root);
+            _days.Value = Math.Clamp(_settings.PassDays, 7, 30);
+
+            Controls.Add(_content);
+            Controls.Add(Sidebar());
+            AddPage("Sign in", SignInPage());
+            AddPage("Players", PlayersPage());
+            AddPage("My scripts", ScriptsPage());
+            AddPage("Sort files", SortPage());
+            AddPage("Settings", SettingsPage());
+            Show(0);
+
+            HandleCreated += (_, _) => Theme.DarkTitleBar(this);
+            SetUpTray(startHidden);
+            Shown += async (_, _) =>
+            {
+                UpdatePluginQuietly();
+                StartDrive();
+                RefreshAccount();
+                RefreshScripts();
+                await CheckSite();
+                if (_data.HasPass) await SyncNow(quiet: true);
+                await CheckForNewHelper();
+            };
+            FormClosing += (_, e) =>
+            {
+                // While the drive is on, closing the window keeps the helper running by the clock.
+                if (!_quitting && e.CloseReason == CloseReason.UserClosing && DriveHost.Running)
+                {
+                    e.Cancel = true;
+                    HideToTray();
+                    return;
+                }
+                _signInCts?.Cancel();
+                DriveHost.Stop();
+                _tray?.Dispose();
+                _data.Forget();
+            };
+        }
+
+        SiteClient Client => new(_settings.SiteUrl, _data);
+        void SaveSettings() => _settings.Save(_data.Root);
+
+        // ---------------------------------------------------------------- Frame
+
+        Control Sidebar()
+        {
+            var side = new Panel { Dock = DockStyle.Left, Width = 230, BackColor = Theme.Bg2 };
+            side.Paint += (_, e) => { using var p = new Pen(Theme.Line); e.Graphics.DrawLine(p, side.Width - 1, 0, side.Width - 1, side.Height); };
+
+            var brand = new Panel { Dock = DockStyle.Top, Height = 86, BackColor = Theme.Bg2 };
+            // The logo and "paidscripts.fun" exactly as the site header shows them (drawn from the site, 4x size).
+            var mark = LoadImage("brand.png");
+            brand.Paint += (_, e) =>
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                var k = DeviceDpi / 96f;
+                if (mark != null)
+                {
+                    var w = Math.Min(brand.Width - 36 * k, mark.Width / 4f * k);
+                    var h = w * mark.Height / mark.Width;
+                    g.DrawImage(mark, new RectangleF(18 * k, 20 * k, w, h));
+                }
+                TextRenderer.DrawText(g, "Helper", Theme.Small, new Point((int)(60 * k), (int)(56 * k)), Theme.Faint);
+            };
+
+            var nav = new Panel { Dock = DockStyle.Top, Height = 5 * 44 + 10, BackColor = Theme.Bg2, Padding = new Padding(0, 6, 0, 0) };
+            var foot = new Panel { Dock = DockStyle.Bottom, Height = 106, BackColor = Theme.Bg2, Padding = new Padding(22, 8, 12, 8) };
+            _sideWho.Dock = DockStyle.Fill;
+            foot.Controls.Add(_sideWho);
+            SetUpUpdateButton(foot);
+
+            side.Controls.Add(foot);
+            side.Controls.Add(nav);
+            side.Controls.Add(brand);
+            side.Tag = nav;
+            return side;
+        }
+
+        static Image LoadImage(string name)
+        {
+            try
+            {
+                using var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
+                return s == null ? null : new Bitmap(s);
+            }
+            catch { return null; }
+        }
+
+        void AddPage(string title, Control page)
+        {
+            var navPanel = (Panel)Controls.OfType<Panel>().First(p => p.Dock == DockStyle.Left).Tag;
+            var item = new NavItem(title);
+            var index = _pages.Count;
+            item.Click += (_, _) => Show(index);
+            navPanel.Controls.Add(item);
+            item.BringToFront();
+            page.Visible = false;
+            _content.Controls.Add(page);
+            _pages.Add((item, page));
+        }
+
+        void Show(int index)
+        {
+            for (var i = 0; i < _pages.Count; i++)
+            {
+                _pages[i].page.Visible = i == index;
+                _pages[i].nav.Selected = i == index;
+                _pages[i].nav.Invalidate();
+            }
+        }
+
+        static ScrollHost Page(string title, string intro, params Control[] items)
+        {
+            var col = Stack();
+            col.Controls.Add(Theme.Heading(title, big: true));
+            if (intro != null) col.Controls.Add(Theme.Label(intro, null, Theme.Muted, 640));
+            col.Controls.AddRange(items);
+            return new ScrollHost(col);
+        }
+
+        static Card CardOf(params Control[] items)
+        {
+            var c = new Card();
+            c.Controls.AddRange(items);
+            c.MinimumSize = new Size(720, 0);
+            return c;
+        }
+
+        // ---------------------------------------------------------------- Sign in
+
+        Control SignInPage()
+        {
+            _nameRow.Controls.AddRange(new Control[] { _nameLabel, _name });
+            var page = Page("Sign in", "Sign in once, then your scripts work offline. Every player you set up here uses this sign-in, so you never sign in inside a player.",
+                CardOf(_who, _whoDetail),
+                CardOf(Theme.Heading("Sign in"), _mode, _nameRow,
+                    Row(Inline("Stay signed in for"), _days, Inline("days (7 to 30). After that, signing in again takes one click.")),
+                    Row(_signIn, _cancel, _signOut), _signStatus),
+                CardOf(Theme.Label("Your privacy", Theme.Bold, Theme.Text),
+                    Theme.Label("Your EroScripts password never goes through Paidscripts or this helper. You type a short code on paidscripts.fun while you are signed in there, and this PC gets its own pass.", Theme.Small, Theme.Muted, 680),
+                    Theme.Label("This PC's own key is sealed by Windows to your Windows account, so your sign-in cannot be copied to another PC.", Theme.Small, Theme.Muted, 680)));
+
+            _cancel.Visible = false;
+            _days.ValueChanged += (_, _) => { _settings.PassDays = (int)_days.Value; SaveSettings(); };
+            _name.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; _signIn.PerformClick(); } };
+            _signIn.Click += async (_, _) => await SignIn();
+            _cancel.Click += (_, _) => _signInCts?.Cancel();
+            _signOut.Click += async (_, _) =>
+            {
+                await Busy(_signStatus, "Signing out...", async () =>
+                {
+                    await Client.SignOut();
+                    return "Signed out on this PC. Your locked files stay where they are and open again after you sign in.";
+                });
+                RefreshAccount();
+                RefreshScripts();
+            };
+            return page;
+        }
+
+        async Task CheckSite()
+        {
+            try { _testMode = await Client.IsTestMode(); }
+            catch (LockError) { _testMode = null; }
+            if (_testMode == true)
+                _mode.Text = "The site is in test mode: type any EroScripts name and you are signed in as that person. Nothing is sent to EroScripts.";
+            else if (_testMode == false)
+                _mode.Text = "Clicking Sign in shows a short code and opens paidscripts.fun/pair in your browser. Type the code there (signed in on the site), and this PC signs in by itself.";
+            else
+                _mode.Text = $"Could not reach the site at {_settings.SiteUrl}. Scripts you already have still play. Check the site address under Settings.";
+            _nameRow.Visible = _testMode != false;
+        }
+
+        async Task SignIn()
+        {
+            if (_testMode == null) await CheckSite();
+            _signInCts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            var ct = _signInCts.Token;
+            _cancel.Visible = _testMode == false;
+            await Busy(_signStatus, _testMode == false ? "Getting a sign-in code..." : "Signing in...", async () =>
+            {
+                PassInfo p;
+                if (_testMode == false)
+                    p = await Client.SignInWithCode((int)_days.Value, "Paidscripts Helper", (code, link) =>
+                    {
+                        _signStatus.Text = $"Your code: {code}\nType it at {link.Split('?')[0]} (it just opened in your browser). Waiting...";
+                        _signStatus.ForeColor = Theme.Text;
+                        OpenBrowser(link);
+                    }, ct);
+                else
+                {
+                    if (string.IsNullOrWhiteSpace(_name.Text))
+                        throw new LockError("Type an EroScripts name first. (In test mode any name works, for example DemoFan.)");
+                    p = await Client.SignInTestMode(_name.Text.Trim(), (int)_days.Value, ct);
+                }
+                var r = await Client.Sync(_settings.Want, ct);
+                return $"Signed in. " + Describe(r);
+            });
+            _cancel.Visible = false;
+            RefreshAccount();
+            RefreshScripts();
+        }
+
+        static void OpenBrowser(string url)
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { Clipboard.SetText(url); MessageBox.Show("Your browser did not open. The sign-in address is copied: paste it into your browser."); }
+        }
+
+        void RefreshAccount()
+        {
+            try
+            {
+                var p = _data.CurrentPass();
+                _who.Text = $"Signed in as {p.Username}";
+                _who.ForeColor = Theme.Text;
+                _whoDetail.Text = $"Paidscripts account {p.Account}. This PC works offline until {p.ExpiresText}.";
+                _sideWho.Text = $"Signed in as {p.Username}\nOffline until {p.ExpiresText}";
+                _signOut.Enabled = true;
+            }
+            catch (LockError e)
+            {
+                _who.Text = _data.HasPass ? "Please sign in again" : "Not signed in";
+                _who.ForeColor = Theme.Warn;
+                _whoDetail.Text = e.Message;
+                _sideWho.Text = "Not signed in";
+                _signOut.Enabled = _data.HasPass;
+            }
+        }
+
+        // ---------------------------------------------------------------- Players
+
+        Control PlayersPage()
+        {
+            _mfpPanel.Controls.Add(Theme.Label("Where is MultiFunPlayer.exe?", Theme.Bold, Theme.Text));
+            _mfpPanel.Controls.Add(Row(_mfpPath));
+            _mfpPanel.Controls.Add(Row(_find, _browse));
+            _mfpPanel.Controls.Add(Row(_setUp, _remove));
+            _mfpPanel.Controls.Add(_mfpStatus);
+
+            var detail = new Card { MinimumSize = new Size(560, 380) };
+            detail.Controls.AddRange(new Control[] { _playerName, _playerAbout, _mfpPanel, DrivePanel(), HandyPanel(), AskPanel() });
+
+            var listCard = new Card { Padding = new Padding(6), Margin = new Padding(0, 0, 16, 14) };
+            listCard.Controls.Add(_players);
+
+            var row = Row(listCard, detail);
+            row.WrapContents = false;
+            var page = Page("Players", "Which player do you use? Pick it, and the helper sets it up to play your locked scripts.", row);
+
+            foreach (var p in Players.All) _players.Items.Add(p);
+            Theme.DarkScrollbars(_players);
+            _players.DrawItem += (_, e) =>
+            {
+                if (e.Index < 0) return;
+                var p = (PlayerInfo)_players.Items[e.Index];
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var bg = new SolidBrush(Theme.Panel)) g.FillRectangle(bg, e.Bounds);
+                var r = new RectangleF(e.Bounds.X + 2, e.Bounds.Y + 3, e.Bounds.Width - 4, e.Bounds.Height - 6);
+                if ((e.State & DrawItemState.Selected) != 0)
+                {
+                    using var path = Theme.Rounded(r, 9);
+                    using var sel = new SolidBrush(Theme.Panel2);
+                    g.FillPath(sel, path);
+                    using var pen = new Pen(Theme.Accent);
+                    g.DrawPath(pen, path);
+                }
+                TextRenderer.DrawText(g, p.Name, Theme.Bold, new Rectangle(e.Bounds.X + 14, e.Bounds.Y, e.Bounds.Width - 100, e.Bounds.Height),
+                    Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                var ask = p.Kind == PlayerKind.Ask;
+                var tag = ask ? "Ask" : p.Supported ? "Ready" : "Coming";
+                var tagColor = ask ? Theme.Accent : p.Supported ? Theme.Good : Theme.Muted;
+                var tagSize = TextRenderer.MeasureText(tag, Theme.Small);
+                var tr = new RectangleF(e.Bounds.Right - tagSize.Width - 22, e.Bounds.Y + (e.Bounds.Height - 22) / 2f, tagSize.Width + 12, 22);
+                using (var tp = Theme.Rounded(tr, 11))
+                using (var tb = new SolidBrush(Color.FromArgb(ask ? 40 : p.Supported ? 40 : 30, tagColor)))
+                    g.FillPath(tb, tp);
+                TextRenderer.DrawText(g, tag, Theme.Small, Rectangle.Round(tr), tagColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            };
+            _players.SelectedIndexChanged += (_, _) => { ShowPlayer(); _players.Invalidate(); };
+            _players.SelectedIndex = 0;
+
+            _mfpPath.Text = _settings.MultiFunPlayerPath ?? "";
+            _mfpPath.Leave += (_, _) => { _settings.MultiFunPlayerPath = _mfpPath.Text.Trim().Trim('"'); SaveSettings(); RefreshMfp(); };
+            _find.Click += async (_, _) =>
+            {
+                _mfpStatus.Text = "Looking for MultiFunPlayer...";
+                _find.Enabled = false;
+                var found = await Task.Run(MultiFunPlayer.Find);
+                _find.Enabled = true;
+                if (found == null)
+                {
+                    _mfpStatus.Text = "Could not find MultiFunPlayer.exe. Click Browse and pick it yourself (it is in the folder you unzipped MultiFunPlayer to).";
+                    return;
+                }
+                _mfpPath.Text = found;
+                _settings.MultiFunPlayerPath = found;
+                SaveSettings();
+                RefreshMfp();
+            };
+            _browse.Click += (_, _) =>
+            {
+                using var dlg = new OpenFileDialog { Filter = "MultiFunPlayer|MultiFunPlayer.exe|Programs|*.exe", Title = "Pick MultiFunPlayer.exe" };
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                _mfpPath.Text = dlg.FileName;
+                _settings.MultiFunPlayerPath = dlg.FileName;
+                SaveSettings();
+                RefreshMfp();
+            };
+            _setUp.Click += (_, _) =>
+            {
+                try
+                {
+                    MultiFunPlayer.Install(_settings.MultiFunPlayerPath);
+                    RefreshMfp();
+                    _mfpStatus.Text += MultiFunPlayer.IsRunning()
+                        ? " MultiFunPlayer is open, so it picks the plugin up by itself in a few seconds."
+                        : " Start MultiFunPlayer: a Paidscripts panel shows at the top of its window.";
+                }
+                catch (Exception e) { _mfpStatus.Text = "Could not set it up: " + e.Message; }
+            };
+            _remove.Click += (_, _) =>
+            {
+                try { MultiFunPlayer.Remove(_settings.MultiFunPlayerPath); RefreshMfp(); }
+                catch (Exception e) { _mfpStatus.Text = "Could not remove it: " + e.Message; }
+            };
+            return page;
+        }
+
+        void ShowPlayer()
+        {
+            var p = Players.All[Math.Max(0, _players.SelectedIndex)];
+            _playerName.Text = p.Name;
+            _playerAbout.Text = p.About;
+            _mfpPanel.Visible = p.Kind == PlayerKind.Plugin;
+            if (_mfpPanel.Visible) RefreshMfp();
+            _drivePanel.Visible = p.Kind == PlayerKind.Drive || p.Kind == PlayerKind.AnyDrive;
+            if (_drivePanel.Visible) RefreshDrivePlayer(p);
+            _handyPanel.Visible = p.Kind == PlayerKind.Handy;
+            _askPanel.Visible = p.Kind == PlayerKind.Ask;
+            if (_askPanel.Visible) _ = LoadRequests();
+        }
+
+        void RefreshMfp()
+        {
+            var exe = _settings.MultiFunPlayerPath;
+            var ok = !string.IsNullOrWhiteSpace(exe) && File.Exists(exe);
+            _setUp.Enabled = ok;
+            _remove.Enabled = ok && MultiFunPlayer.InstalledVersion(exe) > 0;
+            _mfpStatus.ForeColor = Theme.Text;
+            if (!ok)
+            {
+                _mfpStatus.Text = string.IsNullOrWhiteSpace(exe) ? "Click \"Find it for me\", or Browse to MultiFunPlayer.exe." : "There is no MultiFunPlayer.exe at that place.";
+                _setUp.Text = "Set up";
+                return;
+            }
+            var have = MultiFunPlayer.InstalledVersion(exe);
+            var mine = MultiFunPlayer.VersionOf(MultiFunPlayer.EmbeddedPlugin());
+            if (have == 0) { _setUp.Text = "Set up"; _mfpStatus.Text = "Not set up yet. Click Set up to add the Paidscripts plugin to MultiFunPlayer."; }
+            else if (have < mine) { _setUp.Text = "Update"; _mfpStatus.ForeColor = Theme.Warn; _mfpStatus.Text = $"Set up, but with an older plugin (version {have}). Click Update for version {mine}."; }
+            else { _setUp.Text = "Set up again"; _mfpStatus.ForeColor = Theme.Good; _mfpStatus.Text = $"Set up (plugin version {have}). Locked scripts play in MultiFunPlayer by themselves."; }
+        }
+
+        // ---------------------------------------------------------------- My scripts
+
+        Control ScriptsPage()
+        {
+            _list.Columns.Add("Script", 300);
+            _list.Columns.Add("Files", 160);
+            _list.Columns.Add("Works offline until", 170);
+            _list.Columns.Add("In folder", 200);
+            _list.Width = 834;
+
+            var other = new Pill("Other folder...") { Dim = true };
+            other.Click += (_, _) => PickOtherFolder();
+            _pills.Tag = other;
+
+            var page = Page("My scripts", "Your locked scripts, one folder at a time. Pick a folder to see what is in it.",
+                _syncStatus, _pills, _list, _listEmpty);
+            page.AddCorner(_sync);
+            _sync.Click += async (_, _) => await SyncNow(quiet: false);
+            return page;
+        }
+
+        /// <summary>Browse to any folder. If it is not one of the saved folders, offer to save it.</summary>
+        void PickOtherFolder()
+        {
+            using var dlg = new FolderBrowserDialog { Description = "Pick a folder with locked scripts", UseDescriptionForTitle = true };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            var path = dlg.SelectedPath;
+            var saved = _settings.ScriptFolders.FirstOrDefault(f => SamePath(f.Path, path));
+            if (saved != null || SamePath(path, _data.LibraryFolder))
+            {
+                _showing = saved;
+                RefreshScripts();
+                return;
+            }
+            using var ask = new AskSave(path);
+            var answer = ask.ShowDialog(this);
+            var folder = new ScriptFolder { Path = path, Subfolders = ask.Subfolders };
+            if (answer == DialogResult.Yes)
+            {
+                _settings.ScriptFolders.Add(folder);
+                SaveSettings();
+                _unsaved = null;
+            }
+            else _unsaved = folder;
+            _showing = folder;
+            RefreshScripts();
+        }
+
+        static bool SamePath(string a, string b)
+        {
+            try { return string.Equals(Path.GetFullPath(a).TrimEnd('\\', '/'), Path.GetFullPath(b).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
+
+        async Task SyncNow(bool quiet)
+        {
+            _sync.Enabled = false;
+            await Busy(_syncStatus, "Syncing...", async () => Describe(await Client.Sync(_settings.Want)), quiet);
+            _sync.Enabled = true;
+            RefreshAccount();
+            RefreshScripts();
+            RefreshPlays();
+            _driveModel?.Forget();
+        }
+
+        void RefreshScripts()
+        {
+            // Settings: the saved folders.
+            _folders.BeginUpdate();
+            _folders.Items.Clear();
+            _folders.Items.Add(new ListViewItem(new[] { "Paidscripts library (where Sync puts new scripts)", "" }) { ForeColor = Theme.Muted });
+            foreach (var f in _settings.ScriptFolders)
+                _folders.Items.Add(new ListViewItem(new[] { f.Path, f.Subfolders ? "Yes" : "No" })
+                { Tag = f, ForeColor = Directory.Exists(f.Path) ? Theme.Text : Theme.Bad, ToolTipText = Directory.Exists(f.Path) ? f.Path : "This folder is not there right now." });
+            _folders.EndUpdate();
+            FitHeight(_folders);
+            _removeFolder.Enabled = _folders.SelectedItems.Count > 0 && _folders.SelectedItems[0].Tag is ScriptFolder;
+
+            // My scripts: the folder switcher.
+            if (_showing != null && _showing != _unsaved && !_settings.ScriptFolders.Contains(_showing)) _showing = null;
+            _pills.SuspendLayout();
+            foreach (var c in _pills.Controls.OfType<Pill>().Where(c => c != _pills.Tag).ToList()) { _pills.Controls.Remove(c); c.Dispose(); }
+            _pills.Controls.Clear();
+            void AddPill(string text, ScriptFolder f, string tip)
+            {
+                var pill = new Pill(text) { Selected = f == _showing, Dim = f != null && !Directory.Exists(f.Path) };
+                pill.Click += (_, _) => { _showing = f; RefreshScripts(); };
+                _tips.SetToolTip(pill, tip);
+                _pills.Controls.Add(pill);
+            }
+            AddPill("Library", null, "Your Paidscripts library, where Sync puts new scripts");
+            foreach (var f in _settings.ScriptFolders)
+                AddPill(FolderName(f.Path), f, f.Path + (f.Subfolders ? "  (and its subfolders)" : ""));
+            if (_unsaved != null)
+                AddPill(FolderName(_unsaved.Path) + " (not saved)", _unsaved, _unsaved.Path);
+            _pills.Controls.Add((Control)_pills.Tag);
+            _pills.MaximumSize = new Size(840, 0);
+            _pills.ResumeLayout();
+
+            // My scripts: what is in the folder being shown.
+            _list.BeginUpdate();
+            _list.Items.Clear();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var root = Path.GetFullPath(_showing?.Path ?? _data.LibraryFolder);
+            var entries = _showing == null ? _data.Library() : _data.Library(new[] { _showing }, includeLibrary: false);
+            foreach (var e in entries)
+            {
+                var files = e.Header.IsMulti ? "every axis (" + (1 + e.Header.Axes.Count) + ")" : "stroke only";
+                var until = e.UnlockedForGood ? "unlocked for good"
+                          : e.OfflineUntil == null ? "no license yet, Sync"
+                          : e.OfflineUntil <= now ? "ran out, Sync to renew"
+                          : e.OfflineUntilText;
+                var rel = Path.GetRelativePath(root, Path.GetDirectoryName(Path.GetFullPath(e.Path)));
+                var where = rel == "." ? "(top of the folder)" : rel;
+                var color = e.UnlockedForGood || (e.OfflineUntil ?? 0) > now ? Theme.Text : Theme.Warn;
+                _list.Items.Add(new ListViewItem(new[] { e.Header.Title, files, until, where }) { ForeColor = color, ToolTipText = e.Path });
+            }
+            _list.EndUpdate();
+            FitHeight(_list);
+            _list.Visible = _list.Items.Count > 0;
+            _listEmpty.Visible = _list.Items.Count == 0;
+            _listEmpty.Text = _showing != null && !Directory.Exists(_showing.Path) ? "This folder is not there right now. Is the drive plugged in?"
+                            : _showing != null ? "No locked scripts in this folder" + (_showing.Subfolders ? " or its subfolders." : ".")
+                            : _data.HasPass ? "Nothing in your library yet. Press Sync now to fetch your scripts."
+                            : "Nothing here yet. Sign in, and your locked scripts come here by themselves.";
+        }
+
+        static string FolderName(string path)
+        {
+            var name = Path.GetFileName(path.TrimEnd('\\', '/'));
+            return string.IsNullOrEmpty(name) ? path : name;
+        }
+
+        readonly ToolTip _tips = new();
+
+        // ---------------------------------------------------------------- Settings
+
+        Control SettingsPage()
+        {
+            _folders.Columns.Add("Folder", 560);
+            _folders.Columns.Add("Subfolders", 120);
+            _folders.Width = 684;
+            var page = Page("Settings", null,
+                CardOf(Theme.Heading("Your script folders"),
+                    Theme.Label("Where you keep locked scripts. Players look in all of these, along with the folder next to each video, and My scripts lets you flip between them. Your Paidscripts library is always included.", Theme.Small, Theme.Muted, 680),
+                    _folders, Row(_addFolder, _subfolders, _removeFolder)),
+                CardOf(Theme.Heading("Popular scripts"), _sharePlays,
+                    Theme.Label("When you have played through at least half of a script's movement (long still parts don't count, and neither does skipping ahead), that counts as one play. Plays are sent to paidscripts.fun when you sync, so the site can show what people play most. Only the script, which video and the day are sent, and each script counts at most once a day for you. Nothing else about you or this PC.", Theme.Small, Theme.Muted, 680),
+                    _playsWaiting),
+                CardOf(Theme.Heading("Site address"), Theme.Label("Where the helper signs in and syncs. Leave it as it is unless you were told otherwise.", Theme.Small, Theme.Muted, 680), _site),
+                CardOf(Theme.Heading("Multi-axis scripts"), Theme.Label("Which locked files to fetch for scripts with extra axes.", Theme.Small, Theme.Muted, 680), _want));
+
+            _addFolder.Click += (_, _) =>
+            {
+                using var dlg = new FolderBrowserDialog { Description = "Pick a folder where you keep locked scripts", UseDescriptionForTitle = true };
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                var existing = _settings.ScriptFolders.FirstOrDefault(f => SamePath(f.Path, dlg.SelectedPath));
+                if (existing != null) existing.Subfolders = _subfolders.Checked;
+                else _settings.ScriptFolders.Add(new ScriptFolder { Path = dlg.SelectedPath, Subfolders = _subfolders.Checked });
+                if (_unsaved != null && SamePath(_unsaved.Path, dlg.SelectedPath)) { _showing = null; _unsaved = null; }
+                SaveSettings();
+                RefreshScripts();
+            };
+            _subfolders.CheckedChanged += (_, _) =>
+            {
+                if (_folders.SelectedItems.Count == 0) return;
+                foreach (ListViewItem it in _folders.SelectedItems)
+                    if (it.Tag is ScriptFolder f) f.Subfolders = _subfolders.Checked;
+                SaveSettings();
+                RefreshScripts();
+            };
+            _folders.SelectedIndexChanged += (_, _) =>
+            {
+                if (_folders.SelectedItems.Count > 0 && _folders.SelectedItems[0].Tag is ScriptFolder f)
+                    _subfolders.Checked = f.Subfolders;
+                _removeFolder.Enabled = _folders.SelectedItems.Count > 0 && _folders.SelectedItems[0].Tag is ScriptFolder;
+            };
+            _removeFolder.Enabled = false;
+            _removeFolder.Click += (_, _) =>
+            {
+                foreach (ListViewItem it in _folders.SelectedItems)
+                    if (it.Tag is ScriptFolder f) _settings.ScriptFolders.Remove(f);
+                SaveSettings();
+                RefreshScripts();
+            };
+
+            _sharePlays.Checked = _settings.SharePlays;
+            _sharePlays.CheckedChanged += (_, _) =>
+            {
+                _settings.SharePlays = _sharePlays.Checked;
+                SaveSettings();
+                if (!_sharePlays.Checked) PlayLog.Remove(_data, PlayLog.Pending(_data)); // turned off: forget unsent plays too
+                RefreshPlays();
+            };
+            RefreshPlays();
+
+            _site.Text = _settings.SiteUrl;
+            _site.Leave += async (_, _) =>
+            {
+                var v = _site.Text.Trim().TrimEnd('/');
+                if (v == _settings.SiteUrl) return;
+                _settings.SiteUrl = v;
+                SaveSettings();
+                await CheckSite();
+            };
+            _want.Items.AddRange(new object[] { "Both (stroke only and every axis)", "Stroke only", "Every axis" });
+            _want.SelectedIndex = _settings.Want == "stroke" ? 1 : _settings.Want == "multi" ? 2 : 0;
+            _want.SelectedIndexChanged += (_, _) => { _settings.Want = new[] { "both", "stroke", "multi" }[_want.SelectedIndex]; SaveSettings(); };
+            return page;
+        }
+
+        // ---------------------------------------------------------------- Bits
+
+        void RefreshPlays()
+        {
+            var n = PlayLog.Pending(_data).Count;
+            _playsWaiting.Text = n == 0 ? "" : $"{n} play(s) waiting to be sent with the next sync.";
+        }
+
+        static string Describe(SyncResult r) =>
+            $"Synced {r.Licenses} script(s), {r.Files.Count} new locked file(s)."
+            + (r.Problems.Count > 0 ? " Problems: " + string.Join(" ", r.Problems) : "");
+
+        async Task Busy(Label status, string working, Func<Task<string>> work, bool quiet = false)
+        {
+            if (!quiet) { status.Text = working; status.ForeColor = Theme.Muted; }
+            UseWaitCursor = !quiet;
+            try { status.Text = await work(); status.ForeColor = Theme.Good; }
+            catch (OperationCanceledException) { status.Text = "Stopped."; status.ForeColor = Theme.Muted; }
+            catch (LockError e) { if (!quiet || _data.HasPass) { status.Text = e.Message; status.ForeColor = Theme.Warn; } }
+            catch (Exception e) { status.Text = "Something went wrong: " + e.Message; status.ForeColor = Theme.Bad; }
+            finally { UseWaitCursor = false; }
+        }
+
+        static void OpenFolder(string path)
+        {
+            try { Directory.CreateDirectory(path); Process.Start("explorer.exe", "\"" + path + "\""); } catch { }
+        }
+
+        static FlowLayoutPanel Stack() => new()
+        {
+            FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent,
+        };
+
+        static FlowLayoutPanel Row(params Control[] items)
+        {
+            var r = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.LeftToRight, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = new Padding(0, 2, 0, 8), WrapContents = true, BackColor = Color.Transparent,
+            };
+            r.Controls.AddRange(items);
+            return r;
+        }
+
+        static Label Inline(string s) => new() { Text = s, AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(0, 9, 8, 0), BackColor = Color.Transparent };
+
+        /// <summary>Makes a list exactly as tall as its rows, so it never shows its own scrollbar (the page scrolls instead).</summary>
+        static void FitHeight(ListView lv)
+        {
+            var n = lv.Items.Count;
+            if (!lv.IsHandleCreated && lv.Parent != null) _ = lv.Handle; // so the real row size is known
+            var h = lv.IsHandleCreated && n > 0 ? lv.GetItemRect(n - 1).Bottom + 2 : 30 + n * 30 + 2;
+            lv.Height = Math.Max(h, 34);
+        }
+
+        /// <summary>A details list drawn in the Paidscripts colors.</summary>
+        static ListView DarkList()
+        {
+            var lv = new ListView
+            {
+                View = View.Details, FullRowSelect = true, HideSelection = false, OwnerDraw = true, BorderStyle = BorderStyle.None,
+                BackColor = Theme.Panel, ForeColor = Theme.Text, ShowItemToolTips = true, MultiSelect = false, Margin = new Padding(0, 4, 0, 12),
+                HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            };
+            Theme.DarkScrollbars(lv);
+            lv.DrawColumnHeader += (_, e) =>
+            {
+                using (var b = new SolidBrush(Theme.Panel2)) e.Graphics.FillRectangle(b, e.Bounds);
+                using (var p = new Pen(Theme.Line)) e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                TextRenderer.DrawText(e.Graphics, e.Header.Text, Theme.Small, Rectangle.Inflate(e.Bounds, -8, 0), Theme.Muted,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            };
+            lv.DrawItem += (_, e) => { };
+            lv.DrawSubItem += (_, e) =>
+            {
+                var selected = e.Item.Selected;
+                using (var b = new SolidBrush(selected ? Theme.Panel2 : (e.ItemIndex % 2 == 0 ? Theme.Panel : Color.FromArgb(255, 0x16, 0x1f, 0x31)))) e.Graphics.FillRectangle(b, e.Bounds);
+                if (selected && e.ColumnIndex == 0)
+                    using (var a = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(a, e.Bounds.Left, e.Bounds.Top + 3, 3, e.Bounds.Height - 6);
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, Theme.Body, Rectangle.Inflate(e.Bounds, -8, 0),
+                    e.ColumnIndex == 0 ? e.Item.ForeColor : Theme.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            };
+            // Taller rows.
+            var il = new ImageList { ImageSize = new Size(1, 30) };
+            lv.SmallImageList = il;
+            return lv;
+        }
+    }
+
+    /// <summary>"Save this folder?" in the Paidscripts look.</summary>
+    sealed class AskSave : Form
+    {
+        readonly CheckBox _sub = new() { Text = "Also look in its subfolders", Checked = true, AutoSize = true, ForeColor = Theme.Text, Margin = new Padding(0, 4, 0, 14) };
+        public bool Subfolders => _sub.Checked;
+
+        public AskSave(string path)
+        {
+            Text = "Save this folder?";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Panel;
+            ForeColor = Theme.Text;
+            Font = Theme.Body;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            Padding = new Padding(22, 18, 22, 16);
+
+            var col = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, BackColor = Color.Transparent };
+            col.Controls.Add(Theme.Heading("Add this folder to your saved folders?"));
+            col.Controls.Add(Theme.Label(path, Theme.Bold, Theme.Text, 460));
+            col.Controls.Add(Theme.Label("Saved folders show up on My scripts for quick switching, and your players look in them for locked scripts. You can change them any time in Settings.", null, Theme.Muted, 460));
+            col.Controls.Add(_sub);
+            var yes = new PsButton("Save it", true) { DialogResult = DialogResult.Yes };
+            var no = new PsButton("Just look this time") { DialogResult = DialogResult.No };
+            var row = new FlowLayoutPanel { AutoSize = true, BackColor = Color.Transparent, WrapContents = false };
+            row.Controls.Add(yes);
+            row.Controls.Add(no);
+            col.Controls.Add(row);
+            Controls.Add(col);
+            AcceptButton = yes;
+            CancelButton = no;
+            HandleCreated += (_, _) => Theme.DarkTitleBar(this);
+        }
+    }
+}
