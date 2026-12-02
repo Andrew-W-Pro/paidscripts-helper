@@ -303,6 +303,7 @@ namespace Paidscripts.Funlock
                 _cache.Clear();
                 _checked.Clear();
             }
+            lock (_licenses) _licenses.Clear();
         }
 
         byte[] ReleaseKey()
@@ -432,6 +433,52 @@ namespace Paidscripts.Funlock
 
         /// <summary>Every locked file in the library (and the given script folders), with what the licenses here say about it.
         /// includeLibrary false lists only the given folders.</summary>
+        readonly Dictionary<string, (long len, DateTime time, LockedHeader header)> _headers = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, (long len, DateTime time, double? until, string text)> _licenses = new(StringComparer.OrdinalIgnoreCase);
+
+        LockedHeader CachedHeader(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return null;
+                lock (_headers)
+                    if (_headers.TryGetValue(path, out var hit) && hit.len == fi.Length && hit.time == fi.LastWriteTimeUtc)
+                        return hit.header;
+                var h = LockedFile.Load(path).Header;
+                lock (_headers) _headers[path] = (fi.Length, fi.LastWriteTimeUtc, h);
+                return h;
+            }
+            catch (LockError) { return null; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        (double? until, string text) CachedLicense(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return (null, null);
+                lock (_licenses)
+                    if (_licenses.TryGetValue(path, out var hit) && hit.len == fi.Length && hit.time == fi.LastWriteTimeUtc)
+                        return (hit.until, hit.text);
+                double? until = null;
+                string text = null;
+                try
+                {
+                    var lic = ReadSigned(path);
+                    until = lic.GetProperty("offline_until").GetDouble();
+                    text = Text(lic, "offline_until_text");
+                }
+                catch (LockError) { }
+                lock (_licenses) _licenses[path] = (fi.Length, fi.LastWriteTimeUtc, until, text);
+                return (until, text);
+            }
+            catch (IOException) { return (null, null); }
+            catch (UnauthorizedAccessException) { return (null, null); }
+        }
+
         public List<LibraryEntry> Library(IEnumerable<ScriptFolder> scriptFolders = null, bool includeLibrary = true)
         {
             var out1 = new List<LibraryEntry>();
@@ -442,19 +489,11 @@ namespace Paidscripts.Funlock
             var finalKeys = FinalKeys();
             foreach (var f in paths.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => System.IO.Path.GetFileName(x), StringComparer.OrdinalIgnoreCase))
             {
-                LockedHeader h;
-                try { h = LockedFile.Load(f).Header; } catch (LockError) { continue; }
-                double? until = null;
-                string untilText = null;
-                var lp = LicensePath(h);
-                if (File.Exists(lp))
-                    try
-                    {
-                        var lic = ReadSigned(lp);
-                        until = lic.GetProperty("offline_until").GetDouble();
-                        untilText = Text(lic, "offline_until_text");
-                    }
-                    catch (LockError) { }
+                // Thousands of scripts: each file's header and each license are read (and checked) once,
+                // then reused until that file changes.
+                var h = CachedHeader(f);
+                if (h == null) continue;
+                var (until, untilText) = CachedLicense(LicensePath(h));
                 var forGood = finalKeys?.ContainsKey(h.Key) ?? false;
                 out1.Add(new LibraryEntry { Path = f, Header = h, OfflineUntil = until, OfflineUntilText = untilText, UnlockedForGood = forGood });
             }

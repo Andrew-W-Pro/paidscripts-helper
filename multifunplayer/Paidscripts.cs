@@ -3,7 +3,7 @@
 //
 // Made by build_plugin.py from players/csharp/Paidscripts.Funlock and
 // players/multifunplayer/PaidscriptsPlugin.part.cs. Edit those, not this file.
-// plugin-version: 9
+// plugin-version: 14
 
 //#r "System.Text.Json"
 //#r "System.Runtime.Numerics"
@@ -14,8 +14,6 @@
 //#r "System.Net.Sockets"
 //#r "System.Runtime.InteropServices"
 //#r "System.Memory"
-
-using Paidscripts.Funlock;
 
 // ===== Curve25519.cs =====
 // X25519 (RFC 7748) and Ed25519 signature checking (RFC 8032), in plain C#.
@@ -35,7 +33,7 @@ namespace Paidscripts.Funlock
     using System.Numerics;
     using System.Security.Cryptography;
 
-    public static class Curve25519
+    public sealed class Curve25519 : object
     {
         static readonly BigInteger P = BigInteger.Pow(2, 255) - 19;
         static readonly BigInteger L = BigInteger.Pow(2, 252) + BigInteger.Parse("27742317777372353535851937790883648493");
@@ -246,7 +244,7 @@ namespace Paidscripts.Funlock
         public bool SignedOut { get; init; }
     }
 
-    public static class Canon
+    public sealed class Canon : object
     {
         /// <summary>The exact bytes that get signed: keys sorted, no spaces, non-ASCII left as it is.
         /// Numbers are copied exactly as they were written, so they match Python and JavaScript.</summary>
@@ -328,7 +326,7 @@ namespace Paidscripts.Funlock
         }
     }
 
-    public static class Crypto
+    public sealed class Crypto : object
     {
         public static byte[] FromHex(string hex) => Convert.FromHexString(hex.Trim());
         public static string ToHex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
@@ -381,7 +379,7 @@ namespace Paidscripts.Funlock
     }
 
     /// <summary>The readable part of a locked file. Safe to show before unlocking.</summary>
-    public sealed class LockedHeader
+    public sealed class LockedHeader : object
     {
         public JsonElement Raw { get; init; }
         public string ScriptId => Str("script_id");
@@ -402,14 +400,14 @@ namespace Paidscripts.Funlock
 
     /// <summary>One unlocked video: every axis as funscript JSON text, in memory only.
     /// "main" is the stroke; other keys are the original axis names (pitch, roll, suckManual...).</summary>
-    public sealed class UnlockedScript
+    public sealed class UnlockedScript : object
     {
         public LockedHeader Header { get; init; }
         public IReadOnlyDictionary<string, string> Axes { get; init; }
         public string Main => Axes["main"];
     }
 
-    public sealed class LockedFile
+    public sealed class LockedFile : object
     {
         public const string Magic = "paidscripts_locked";
         public const int Version = 1;
@@ -535,7 +533,7 @@ namespace Paidscripts.Funlock
     using System.Runtime.InteropServices;
     using System.Text;
 
-    public static class DeviceKeyStore
+    public sealed class DeviceKeyStore : object
     {
         const string Sealed = "device.key.dpapi";
         const string Plain = "device.key";
@@ -671,7 +669,7 @@ namespace Paidscripts.Funlock
     using System.Text;
     using System.Text.Json;
 
-    public sealed class PassInfo
+    public sealed class PassInfo : object
     {
         public string Account { get; init; }
         public string Username { get; init; }
@@ -680,7 +678,7 @@ namespace Paidscripts.Funlock
         public string RawJson { get; init; }
     }
 
-    public sealed class LibraryEntry
+    public sealed class LibraryEntry : object
     {
         public string Path { get; init; }
         public LockedHeader Header { get; init; }
@@ -690,7 +688,7 @@ namespace Paidscripts.Funlock
         public bool UnlockedForGood { get; init; }
     }
 
-    public sealed class PlayerData
+    public sealed class PlayerData : object
     {
         public const int CacheSize = 16;
 
@@ -948,6 +946,7 @@ namespace Paidscripts.Funlock
                 _cache.Clear();
                 _checked.Clear();
             }
+            lock (_licenses) _licenses.Clear();
         }
 
         byte[] ReleaseKey()
@@ -1077,6 +1076,52 @@ namespace Paidscripts.Funlock
 
         /// <summary>Every locked file in the library (and the given script folders), with what the licenses here say about it.
         /// includeLibrary false lists only the given folders.</summary>
+        readonly Dictionary<string, (long len, DateTime time, LockedHeader header)> _headers = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, (long len, DateTime time, double? until, string text)> _licenses = new(StringComparer.OrdinalIgnoreCase);
+
+        LockedHeader CachedHeader(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return null;
+                lock (_headers)
+                    if (_headers.TryGetValue(path, out var hit) && hit.len == fi.Length && hit.time == fi.LastWriteTimeUtc)
+                        return hit.header;
+                var h = LockedFile.Load(path).Header;
+                lock (_headers) _headers[path] = (fi.Length, fi.LastWriteTimeUtc, h);
+                return h;
+            }
+            catch (LockError) { return null; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        (double? until, string text) CachedLicense(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return (null, null);
+                lock (_licenses)
+                    if (_licenses.TryGetValue(path, out var hit) && hit.len == fi.Length && hit.time == fi.LastWriteTimeUtc)
+                        return (hit.until, hit.text);
+                double? until = null;
+                string text = null;
+                try
+                {
+                    var lic = ReadSigned(path);
+                    until = lic.GetProperty("offline_until").GetDouble();
+                    text = Text(lic, "offline_until_text");
+                }
+                catch (LockError) { }
+                lock (_licenses) _licenses[path] = (fi.Length, fi.LastWriteTimeUtc, until, text);
+                return (until, text);
+            }
+            catch (IOException) { return (null, null); }
+            catch (UnauthorizedAccessException) { return (null, null); }
+        }
+
         public List<LibraryEntry> Library(IEnumerable<ScriptFolder> scriptFolders = null, bool includeLibrary = true)
         {
             var out1 = new List<LibraryEntry>();
@@ -1087,19 +1132,11 @@ namespace Paidscripts.Funlock
             var finalKeys = FinalKeys();
             foreach (var f in paths.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => System.IO.Path.GetFileName(x), StringComparer.OrdinalIgnoreCase))
             {
-                LockedHeader h;
-                try { h = LockedFile.Load(f).Header; } catch (LockError) { continue; }
-                double? until = null;
-                string untilText = null;
-                var lp = LicensePath(h);
-                if (File.Exists(lp))
-                    try
-                    {
-                        var lic = ReadSigned(lp);
-                        until = lic.GetProperty("offline_until").GetDouble();
-                        untilText = Text(lic, "offline_until_text");
-                    }
-                    catch (LockError) { }
+                // Thousands of scripts: each file's header and each license are read (and checked) once,
+                // then reused until that file changes.
+                var h = CachedHeader(f);
+                if (h == null) continue;
+                var (until, untilText) = CachedLicense(LicensePath(h));
                 var forGood = finalKeys?.ContainsKey(h.Key) ?? false;
                 out1.Add(new LibraryEntry { Path = f, Header = h, OfflineUntil = until, OfflineUntilText = untilText, UnlockedForGood = forGood });
             }
@@ -1109,7 +1146,7 @@ namespace Paidscripts.Funlock
 
     /// <summary>One person's settings for one video of a locked script. offset_ms moves every axis in time;
     /// boost (percent, around the middle) and then low..high only change the stroke. Same maths as the site.</summary>
-    public sealed class Adjust
+    public sealed class Adjust : object
     {
         public int OffsetMs { get; init; }
         public int Boost { get; init; } = 100;
@@ -1179,14 +1216,14 @@ namespace Paidscripts.Funlock
     using System.Text.Json;
     using System.Text.Json.Serialization;
 
-    public sealed class ScriptFolder
+    public sealed class ScriptFolder : object
     {
         [JsonPropertyName("path")] public string Path { get; set; }
         /// <summary>Also look in every folder inside it.</summary>
         [JsonPropertyName("subfolders")] public bool Subfolders { get; set; } = true;
     }
 
-    public sealed class SharedSettings
+    public sealed class SharedSettings : object
     {
         public const string DefaultSite = "https://paidscripts.fun";
 
@@ -1210,6 +1247,8 @@ namespace Paidscripts.Funlock
         /// <summary>The players allowed to read scripts on the drive (full paths to their .exe).</summary>
         [JsonPropertyName("drive_players")] public List<string> DrivePlayers { get; set; } = new();
         [JsonPropertyName("start_with_windows")] public bool StartWithWindows { get; set; }
+        /// <summary>Where the helper window was when it last closed: x, y, width, height, and 1 if maximized. Empty the first time.</summary>
+        [JsonPropertyName("helper_window")] public List<int> HelperWindow { get; set; } = new();
 
         // The Handy --------------------------------------------------------------------------
         /// <summary>The Handy's connection key (from the Handy app), for its online sync.</summary>
@@ -1233,6 +1272,11 @@ namespace Paidscripts.Funlock
         /// <summary>The last stop: a folder for what no workflow can sort (no script or video partner, not on Paidscripts,
         /// no workflow takes it), in subfolders by reason. Empty means those files stay where they are. Used by manual sorts only.</summary>
         [JsonPropertyName("sort_leftovers")] public string SortLeftovers { get; set; } = "";
+
+        /// <summary>Game tools: one shared copy of EDI and CubiLink for every modded game. Empty means the default
+        /// (%LOCALAPPDATA%\Paidscripts\Tools). Game folders the person added on the Game tools page.</summary>
+        [JsonPropertyName("tools_folder")] public string ToolsFolder { get; set; } = "";
+        [JsonPropertyName("game_folders")] public List<string> GameFolders { get; set; } = new();
 
         /// <summary>The workflows, turning the older single settings into the first one if there are none yet.</summary>
         public List<SortWorkflow> EnsureWorkflows()
@@ -1263,7 +1307,7 @@ namespace Paidscripts.Funlock
     }
 
     /// <summary>One way of sorting: which scripts it takes (by tags), where they go, and the folder layout there.</summary>
-    public sealed class SortWorkflow
+    public sealed class SortWorkflow : object
     {
         [JsonPropertyName("name")] public string Name { get; set; } = "";
         [JsonPropertyName("root")] public string Root { get; set; } = "";
@@ -1298,7 +1342,7 @@ namespace Paidscripts.Funlock
     using System.Text.Json.Serialization;
     using System.Threading;
 
-    public sealed class PendingPlay
+    public sealed class PendingPlay : object
     {
         [JsonPropertyName("script_id")] public string ScriptId { get; set; }
         [JsonPropertyName("item")] public int Item { get; set; }
@@ -1310,7 +1354,7 @@ namespace Paidscripts.Funlock
 
     /// <summary>The play count tag in a plain (not locked) .funscript from paidscripts.fun, when the
     /// scripter allowed play counting: a top-level "paidscripts": {"v": 1, "script_id": "...", "item": 0}.</summary>
-    public static class PlayTag
+    public sealed class PlayTag : object
     {
         /// <summary>Returns the post and video the tag names (as a header with script_id and item), or null.</summary>
         public static LockedHeader Read(string funscript)
@@ -1331,7 +1375,7 @@ namespace Paidscripts.Funlock
         }
     }
 
-    public static class PlayLog
+    public sealed class PlayLog : object
     {
         static string FileOf(PlayerData data) => data.Sub("plays.json");
 
@@ -1405,7 +1449,7 @@ namespace Paidscripts.Funlock
     /// past steps without playing them. Playing the same part twice counts once.
     /// If the player gives no positions, or the script has almost no movement, it falls back to
     /// time spent playing against half the video length.</summary>
-    public sealed class PlayTimer
+    public sealed class PlayTimer : object
     {
         public const double IdleSeconds = 10;
         const double Slack = 1.5; // how far past "time played x speed" a position may move and still be normal playback
@@ -1554,7 +1598,7 @@ namespace Paidscripts.Funlock
     using System.Threading;
     using System.Threading.Tasks;
 
-    public sealed class SyncResult
+    public sealed class SyncResult : object
     {
         public int Licenses { get; set; }
         public List<string> Files { get; } = new();
@@ -1563,7 +1607,7 @@ namespace Paidscripts.Funlock
         public int PlaysSent { get; set; }
     }
 
-    public sealed partial class SiteClient
+    public sealed partial class SiteClient : object
     {
         static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
 
@@ -1641,21 +1685,7 @@ namespace Paidscripts.Funlock
             return JsonDocument.Parse(text).RootElement.TryGetProperty("mock", out var m) && m.ValueKind == JsonValueKind.True;
         }
 
-        /// <summary>The real sign-in: opens EroScripts in the browser, the user clicks Authorize,
-        /// and the site checks who they are. The EroScripts key is not kept anywhere.</summary>
-        public async Task<PassInfo> SignInWithEroScripts(int days, Action<string> openBrowser, CancellationToken ct = default)
-        {
-            await EnsureServerKey(ct);
-            var apiKey = await EroScriptsSignIn.AuthorizeAsync(_data.ClientId, openBrowser, ct);
-            var text = await Send(HttpMethod.Post, "/api/player/sign-in", new Dictionary<string, object>
-            { ["device"] = _data.DevicePublicHex, ["days"] = days, ["api_key"] = apiKey, ["client_id"] = _data.ClientId }, ct);
-            apiKey = null;
-            _data.SavePass(text);
-            _data.Forget();
-            return _data.CurrentPass();
-        }
-
-        /// <summary>Sign in with a pairing code (EroScripts doesn't let apps use its own sign-in). The site gives a
+        /// <summary>Sign in with your Paidscripts account, using a pairing code. The site gives a
         /// short code; showCode gets it and the address to type it at (which can be opened in the browser). The
         /// person types it while signed in on the website, and this waits for the pass (up to 10 minutes).</summary>
         public async Task<PassInfo> SignInWithCode(int days, string app, Action<string, string> showCode, CancellationToken ct = default)
@@ -1831,7 +1861,7 @@ namespace Paidscripts.Funlock
         }
     }
 
-    public sealed class LatestVersions
+    public sealed class LatestVersions : object
     {
         public string Helper;   // e.g. "0.4.0"
         public int Plugin;      // MultiFunPlayer plugin version
@@ -1842,7 +1872,7 @@ namespace Paidscripts.Funlock
             Version.TryParse(Helper ?? "", out var a) && Version.TryParse(current ?? "", out var b) && a > b;
     }
 
-    public sealed class PlayerRequest
+    public sealed class PlayerRequest : object
     {
         public int Id;
         public string Name, Url, Status, AddedNote;
@@ -1866,127 +1896,6 @@ namespace Paidscripts.Funlock
     }
 }
 
-// ===== EroScriptsSignIn.cs =====
-// EroScripts sign-in with Discourse "User API Keys" (scope session_info only).
-// Same flow as the Paidscripts reference player:
-//
-// 1. Make an RSA key pair and open /user-api-key/new in the user's browser.
-// 2. The user clicks Authorize on EroScripts.
-// 3. EroScripts sends the browser back to this app (a tiny one-time listener on
-//    127.0.0.1) with a payload only this app's RSA key can open: { key, nonce }.
-// 4. The app gives that key to paidscripts.fun, which asks EroScripts who it is
-//    (/session/current.json) and then forgets the key. The app does not keep it either.
-//
-// Before this is used for real: the EroScripts owner has to agree, and add
-// http://127.0.0.1 to the forum's "allowed user api auth redirects" setting.
-
-namespace Paidscripts.Funlock
-{
-    using System;
-    using System.Net;
-    using System.Net.Sockets;
-    using System.Security.Cryptography;
-    using System.Text;
-    using System.Text.Json;
-    using System.Threading;
-    using System.Threading.Tasks;
-
-    public static class EroScriptsSignIn
-    {
-        public const string Forum = "https://discuss.eroscripts.com";
-        public const string AppName = "paidscripts.fun";
-
-        /// <summary>Runs steps 1 to 3 and returns the User API Key. openBrowser is given the address to open.</summary>
-        public static async Task<string> AuthorizeAsync(string clientId, Action<string> openBrowser, CancellationToken ct, string forum = Forum)
-        {
-            using var rsa = RSA.Create(2048);
-            var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            try
-            {
-                var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                var redirect = $"http://127.0.0.1:{port}/signed-in";
-                string Q(string k, string v) => $"{k}={Uri.EscapeDataString(v)}";
-                var url = $"{forum.TrimEnd('/')}/user-api-key/new?" + string.Join("&",
-                    Q("application_name", AppName), Q("client_id", clientId), Q("scopes", "session_info"),
-                    Q("public_key", rsa.ExportSubjectPublicKeyInfoPem()), Q("nonce", nonce), Q("auth_redirect", redirect));
-                openBrowser(url);
-
-                while (true)
-                {
-                    using var client = await listener.AcceptTcpClientAsync(ct);
-                    using var stream = client.GetStream();
-                    var request = await ReadRequestLine(stream, ct);
-                    var target = request.Split(' ').Length > 1 ? request.Split(' ')[1] : "";
-                    var q = target.IndexOf('?');
-                    var path = q >= 0 ? target[..q] : target;
-                    if (path != "/signed-in")
-                    {
-                        await Reply(stream, 404, "Not here.", ct);
-                        continue;
-                    }
-                    string payload = null;
-                    foreach (var part in (q >= 0 ? target[(q + 1)..] : "").Split('&'))
-                        if (part.StartsWith("payload="))
-                            payload = Uri.UnescapeDataString(part["payload=".Length..].Replace('+', ' '));
-                    if (payload == null)
-                    {
-                        await Reply(stream, 400, "EroScripts did not send an answer. Please try signing in again from the Paidscripts Helper.", ct);
-                        throw new LockError("EroScripts did not send an answer. Please try again.");
-                    }
-                    string key;
-                    try
-                    {
-                        var raw = rsa.Decrypt(Convert.FromBase64String(payload.Replace(' ', '+')), RSAEncryptionPadding.Pkcs1);
-                        using var doc = JsonDocument.Parse(raw);
-                        if (doc.RootElement.GetProperty("nonce").GetString() != nonce)
-                            throw new LockError("The answer from EroScripts was for a different sign-in.");
-                        key = doc.RootElement.GetProperty("key").GetString();
-                    }
-                    catch (Exception e) when (e is not LockError)
-                    {
-                        await Reply(stream, 400, "The answer from EroScripts could not be read. Please try again.", ct);
-                        throw new LockError("The answer from EroScripts could not be read.");
-                    }
-                    await Reply(stream, 200, "You are signed in. You can close this tab and go back to the Paidscripts Helper.", ct);
-                    return key;
-                }
-            }
-            finally
-            {
-                listener.Stop();
-            }
-        }
-
-        static async Task<string> ReadRequestLine(NetworkStream s, CancellationToken ct)
-        {
-            var buf = new byte[16384];
-            var sb = new StringBuilder();
-            while (!sb.ToString().Contains("\r\n\r\n") && sb.Length < 16384)
-            {
-                var n = await s.ReadAsync(buf, ct);
-                if (n == 0) break;
-                sb.Append(Encoding.ASCII.GetString(buf, 0, n));
-            }
-            var text = sb.ToString();
-            var end = text.IndexOf("\r\n", StringComparison.Ordinal);
-            return end >= 0 ? text[..end] : text;
-        }
-
-        static async Task Reply(NetworkStream s, int status, string message, CancellationToken ct)
-        {
-            var html = "<!doctype html><meta charset=utf-8><title>Paidscripts</title>"
-                + "<body style=\"font-family:sans-serif;background:#16161d;color:#eee;display:grid;place-items:center;height:90vh\">"
-                + $"<p style=\"font-size:20px\">{WebUtility.HtmlEncode(message)}</p></body>";
-            var body = Encoding.UTF8.GetBytes(html);
-            var head = Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {(status == 200 ? "OK" : "Error")}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
-            await s.WriteAsync(head, ct);
-            await s.WriteAsync(body, ct);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The MultiFunPlayer plugin itself.
 //
@@ -1999,337 +1908,504 @@ namespace Paidscripts.Funlock
 //
 // Signing in happens only in the Paidscripts Helper. This plugin reads the
 // pass and licenses the helper keeps, and notices by itself when they change.
+//
+// Written for the plugin system of MultiFunPlayer's releases (1.29 and newer):
+// one class extends AsyncPluginBase, its settings and panel live in a class
+// that extends PluginSettingsBase, and this file brings its own usings
+// (MultiFunPlayer adds none).
 // ---------------------------------------------------------------------------
 
-[DisplayName("Paidscripts")]
-[JsonObject(MemberSerialization.OptIn)]
-public class PaidscriptsPlugin : PluginBase
+namespace Paidscripts.MultiFunPlayerPlugin
 {
-    public const int PluginVersion = 9; // plugin-version: 9
+    using System;
+    using System.Collections.Generic;
+    using System.Linq;
+    using System.Threading;
+    using System.Threading.Tasks;
+    using MultiFunPlayer.Common;
+    using MultiFunPlayer.MediaSource.MediaResource;
+    using MultiFunPlayer.Plugin;
+    using MultiFunPlayer.Script;
+    using Newtonsoft.Json;
+    using Newtonsoft.Json.Linq;
+    using Paidscripts.Funlock;
+    using Stylet;
 
-    /// <summary>Empty means the usual place, the same one the Paidscripts Helper uses.</summary>
-    [JsonProperty] public string DataFolder { get; set; } = "";
-
-    readonly object _gate = new();
-    readonly PlayTimer _plays = new();
-    string _playSource = "funlock";
-    PlayerData _data;
-    System.IO.FileSystemWatcher _watcher;
-    System.Threading.Timer _debounce;
-    int _generation;
-    string _status = "Pick a video. Locked scripts next to it, in your library or in your script folders, open by themselves.";
-    bool _statusIsProblem;
-
-    System.Windows.Controls.TextBlock _statusText, _passText, _toolbarText;
-    System.Windows.Controls.ListBox _list;
-
-    string Folder => string.IsNullOrWhiteSpace(DataFolder) ? PlayerData.DefaultFolder : DataFolder.Trim();
-
-    PlayerData Data
+    /// <summary>The plugin. MultiFunPlayer makes a new one each time the plugin is started.</summary>
+    public class PaidscriptsPlugin : AsyncPluginBase
     {
-        get
+        public const int PluginVersion = 14; // plugin-version: 14
+
+        readonly PaidscriptsSettings _settings;
+        readonly PlayTimer _plays = new();
+        string _playSource = "funlock";
+        int _generation;
+        MediaResourceInfo _lastMedia;
+        CancellationToken _token;
+
+        public PaidscriptsPlugin(PaidscriptsSettings settings) { _settings = settings; }
+
+        protected override async Task ExecuteAsync(CancellationToken cancellationToken)
         {
-            lock (_gate)
+            _token = cancellationToken;
+            RegisterAction("Paidscripts::Sync", () => { _ = _settings.SyncAsync(cancellationToken); });
+            RegisterAction("Paidscripts::ReloadScripts", ReloadCurrent);
+            RegisterAction("Paidscripts::OpenHelper", _settings.OpenHelper);
+            _settings.Running = this;
+            // Tells the Paidscripts Helper the plugin is running, so its Players list shows "Working".
+            // Only a time is written, nothing about scripts.
+            using var alive = new System.Threading.Timer(_ => _settings.Heartbeat(true), null, 0, 30_000);
+            _settings.SetStatus("Running. Pick a video. Locked scripts next to it, in your library or in your script folders, open by themselves.", false);
+            try { await base.ExecuteAsync(cancellationToken); }
+            finally
             {
-                if (_data == null)
-                {
-                    _data = new PlayerData(Folder);
-                    Watch(_data.Root);
-                }
-                return _data;
+                if (ReferenceEquals(_settings.Running, this)) _settings.Running = null;
+                _settings.Heartbeat(false);
+                _settings.SetStatus("Stopped. Press Start (or turn on start with MultiFunPlayer) so locked scripts open.", false);
             }
         }
-    }
 
-    SharedSettings Settings => SharedSettings.Load(Data.Root);
-
-    protected override void OnInitialize()
-    {
-        RegisterAction("Paidscripts::Sync", () => StartTask(SyncAsync));
-        RegisterAction("Paidscripts::ReloadScripts", () => PublishMessage(new ReloadScriptsRequestMessage()));
-        RegisterAction("Paidscripts::OpenHelper", OpenHelper);
-    }
-
-    protected override void OnDispose()
-    {
-        lock (_gate)
+        protected override void Dispose(bool disposing)
         {
-            _watcher?.Dispose();
-            _watcher = null;
-            _debounce?.Dispose();
-            _data?.Forget();
-        }
-    }
-
-    public override void HandleSettings(JObject settings, SettingsAction action)
-    {
-        base.HandleSettings(settings, action);
-        if (action == SettingsAction.Loading)
-        {
-            lock (_gate)
-            {
-                _watcher?.Dispose();
-                _watcher = null;
-                _data = null;
-            }
-            Execute.OnUIThread(RefreshView);
-        }
-    }
-
-    // When the helper signs in, syncs or signs out, reload by ourselves.
-    void Watch(string root)
-    {
-        try
-        {
-            _watcher?.Dispose();
-            _watcher = new System.IO.FileSystemWatcher(root) { IncludeSubdirectories = true, EnableRaisingEvents = true };
-            System.IO.FileSystemEventHandler changed = (_, e) =>
-            {
-                var name = e.Name ?? "";
-                if (name == "pass.json" || name.StartsWith("licenses") || name.StartsWith("library") || name.EndsWith("final-unlock.json") || name == "settings.json")
-                    (_debounce ??= new System.Threading.Timer(_ => OnDataChanged())).Change(800, System.Threading.Timeout.Infinite);
-            };
-            _watcher.Changed += changed;
-            _watcher.Created += changed;
-            _watcher.Deleted += changed;
-        }
-        catch { }
-    }
-
-    void OnDataChanged()
-    {
-        Data.Forget();
-        Execute.OnUIThread(RefreshView);
-        PublishMessage(new ReloadScriptsRequestMessage());
-    }
-
-    // Playing ---------------------------------------------------------------------
-
-    protected override void HandleMessage(PostScriptSearchMessage message)
-    {
-        var media = message.MediaResource;
-        if (media == null)
-            return;
-        var gen = Interlocked.Increment(ref _generation);
-        _plays.Start(null);
-        try
-        {
-            var path = Data.FindForVideo(media.Name, media.IsFile ? media.Source : null, Settings.ScriptFolders);
-            if (path == null)
-            {
-                WatchTaggedScript(message);
-                return;
-            }
-            var unlocked = Data.Open(path);
-            var scripts = ToResources(unlocked, path, out var skipped);
-            if (gen != Volatile.Read(ref _generation) || scripts.Count == 0)
-                return;
-            PublishMessage(new ChangeScriptMessage(scripts));
-            _playSource = "funlock";
-            _plays.Start(unlocked.Header, unlocked.Axes.TryGetValue("main", out var stroke) ? stroke : null);
-            var axes = string.Join(", ", scripts.Keys.Select(a => a.Name));
-            SetStatus($"Playing '{unlocked.Header.Title}' from memory ({axes})."
-                + (skipped.Count > 0 ? $" Not used by your device settings: {string.Join(", ", skipped)}." : ""), false);
-        }
-        catch (LockError e)
-        {
-            SetStatus(e.Message + (Data.HasPass ? "" : " Open the Paidscripts Helper to sign in."), true);
-        }
-        catch (Exception e)
-        {
-            SetStatus("Could not open the locked script: " + e.Message, true);
-        }
-    }
-
-    // Counting plays (half of the script's moving parts actually played = one play) --
-
-    protected override void HandleMessage(MediaPlayingChangedMessage message) { _plays.Playing(message.IsPlaying); CheckPlay(); }
-    protected override void HandleMessage(MediaDurationChangedMessage message) => _plays.Duration(message.Duration);
-    protected override void HandleMessage(MediaSpeedChangedMessage message) => _plays.Speed(message.Speed);
-    protected override void HandleMessage(MediaPositionChangedMessage message) { _plays.Position(message.Position); CheckPlay(); }
-    protected override void HandleMessage(MediaResetMessage message) => _plays.Start(null);
-
-    /// <summary>A normal .funscript from paidscripts.fun (not locked) whose scripter allowed play counting
-    /// carries a small "paidscripts" tag. Count those the same way.</summary>
-    void WatchTaggedScript(PostScriptSearchMessage message)
-    {
-        try
-        {
-            if (!Settings.SharePlays || message.Scripts == null) return;
-            var stroke = AxisFor("*") ?? AxisFor("stroke");
-            var res = stroke != null && message.Scripts.TryGetValue(stroke, out var r) ? r : message.Scripts.Values.FirstOrDefault();
-            if (res?.Source == null || res.Name == null) return;
-            var file = new System.IO.FileInfo(System.IO.Path.Combine(res.Source, res.Name));
-            if (!file.Exists || file.Length > 64L * 1024 * 1024) return;
-            var text = System.IO.File.ReadAllText(file.FullName);
-            var tag = PlayTag.Read(text);
-            if (tag == null) return;
-            _playSource = "tagged";
-            _plays.Start(tag, text);
-        }
-        catch { }
-    }
-
-    void CheckPlay()
-    {
-        var played = _plays.Check();
-        if (played == null) return;
-        try
-        {
-            if (!Settings.SharePlays) return; // "Help rank popular scripts" is off: nothing is kept or sent
-            PlayLog.Record(Data, played, _playSource);
-            if (Data.HasPass)
-                StartTask(async ct => await new SiteClient(Settings.SiteUrl, Data).SendPlays(null, ct));
-        }
-        catch { }
-    }
-
-    static DeviceAxis AxisFor(string funscriptName) =>
-        DeviceAxis.All.FirstOrDefault(a => a.FunscriptNames.Any(n => string.Equals(n, funscriptName, StringComparison.OrdinalIgnoreCase)))
-        ?? DeviceAxis.All.FirstOrDefault(a => string.Equals(a.Name, funscriptName, StringComparison.OrdinalIgnoreCase));
-
-    static Dictionary<DeviceAxis, IScriptResource> ToResources(UnlockedScript unlocked, string path, out List<string> skipped)
-    {
-        var result = new Dictionary<DeviceAxis, IScriptResource>();
-        skipped = new List<string>();
-        var stem = PlayerData.Stem(unlocked.Header.FileName ?? System.IO.Path.GetFileName(path));
-        var source = System.IO.Path.GetDirectoryName(path);
-        foreach (var (axisName, json) in unlocked.Axes.OrderBy(a => a.Key == "main" ? 0 : 1))
-        {
-            var name = axisName == "main" ? $"{stem}.funscript" : $"{stem}.{axisName}.funscript";
-            var read = FunscriptReader.Default.FromText(name + " (Paidscripts)", source, json);
-            if (!read.IsSuccess)
-                continue;
-            if (read.IsMultiAxis)
-            {
-                foreach (var (axis, res) in read.Resources)
-                    result.TryAdd(axis, res);
-                continue;
-            }
-            var target = axisName == "main" ? AxisFor("*") ?? AxisFor("stroke") : AxisFor(axisName);
-            if (target == null || !result.TryAdd(target, read.Resource))
-                skipped.Add(axisName);
-        }
-        return result;
-    }
-
-    // Syncing (uses the helper's sign-in) -----------------------------------------
-
-    async Task SyncAsync(CancellationToken token)
-    {
-        SetStatus("Syncing...", false);
-        try
-        {
-            var s = Settings;
-            var r = await new SiteClient(s.SiteUrl, Data).Sync(s.Want, token);
-            SetStatus($"Synced {r.Licenses} script(s), {r.Files.Count} new locked file(s)."
-                + (r.Problems.Count > 0 ? " Problems: " + string.Join(" ", r.Problems) : ""), r.Problems.Count > 0);
-            PublishMessage(new ReloadScriptsRequestMessage());
-        }
-        catch (LockError e) { SetStatus(e.Message + (Data.HasPass ? "" : " Open the Paidscripts Helper to sign in."), true); }
-        catch (Exception e) { SetStatus("Something went wrong: " + e.Message, true); }
-        Execute.OnUIThread(RefreshView);
-    }
-
-    void OpenHelper()
-    {
-        var exe = Settings.HelperPath;
-        try
-        {
-            if (!string.IsNullOrEmpty(exe) && System.IO.File.Exists(exe))
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true });
-            else
-                SetStatus("The Paidscripts Helper is not on this PC yet (or it moved). Download it from the site and open it once.", true);
-        }
-        catch (Exception e) { SetStatus("Could not open the Paidscripts Helper: " + e.Message, true); }
-    }
-
-    // The panel -------------------------------------------------------------------
-
-    void SetStatus(string text, bool problem)
-    {
-        _status = text;
-        _statusIsProblem = problem;
-        Execute.OnUIThread(() =>
-        {
-            if (_statusText == null) return;
-            _statusText.Text = _status;
-            if (_statusIsProblem) _statusText.Foreground = System.Windows.Media.Brushes.IndianRed;
-            else _statusText.ClearValue(System.Windows.Controls.TextBlock.ForegroundProperty);
-            _toolbarText.Text = "Paidscripts: " + (_statusIsProblem ? "needs attention" : "ready");
-        });
-    }
-
-    public override System.Windows.UIElement CreateView()
-    {
-        System.Windows.Controls.Button Button(string text, Action onClick)
-        {
-            var b = new System.Windows.Controls.Button { Content = text, Margin = new System.Windows.Thickness(0, 0, 8, 8) };
-            b.Click += (_, _) => onClick();
-            return b;
-        }
-
-        _statusText = new System.Windows.Controls.TextBlock { TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 0, 0, 8) };
-        _passText = new System.Windows.Controls.TextBlock { TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 0, 0, 8), Opacity = 0.8 };
-        _list = new System.Windows.Controls.ListBox { MaxHeight = 260, Margin = new System.Windows.Thickness(0, 4, 0, 0) };
-
-        var buttons = new System.Windows.Controls.WrapPanel { Margin = new System.Windows.Thickness(0, 0, 0, 4) };
-        buttons.Children.Add(Button("Open Paidscripts Helper", OpenHelper));
-        buttons.Children.Add(Button("Sync", () => StartTask(SyncAsync)));
-        buttons.Children.Add(Button("Reload scripts", () => PublishMessage(new ReloadScriptsRequestMessage())));
-        buttons.Children.Add(Button("Open library folder", () =>
-        {
-            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Data.LibraryFolder + "\""); } catch { }
-        }));
-
-        var panel = new System.Windows.Controls.StackPanel();
-        panel.Children.Add(_passText);
-        panel.Children.Add(buttons);
-        panel.Children.Add(_statusText);
-        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "Your locked scripts", FontWeight = System.Windows.FontWeights.SemiBold });
-        panel.Children.Add(_list);
-
-        _toolbarText = new System.Windows.Controls.TextBlock { Text = "Paidscripts", VerticalAlignment = System.Windows.VerticalAlignment.Center };
-        var view = new PluginViewBase { Content = panel, ToolBarContent = _toolbarText };
-        SetStatus(_status, _statusIsProblem);
-        RefreshView();
-        return view;
-    }
-
-    void RefreshView()
-    {
-        if (_list == null) return;
-        try
-        {
-            var d = Data;
+            if (ReferenceEquals(_settings.Running, this)) _settings.Running = null;
             try
             {
-                var p = d.CurrentPass();
-                _passText.Text = $"Signed in as {p.Username} through the Paidscripts Helper. This PC works offline until {p.ExpiresText}.";
+                UnregisterAction("Paidscripts::Sync");
+                UnregisterAction("Paidscripts::ReloadScripts");
+                UnregisterAction("Paidscripts::OpenHelper");
             }
-            catch (LockError e) { _passText.Text = e.Message + " Sign in with the Paidscripts Helper."; }
-
-            _list.Items.Clear();
-            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            foreach (var e in d.Library(Settings.ScriptFolders))
-            {
-                var kind = e.Header.IsMulti ? $"every axis ({string.Join(", ", new[] { "stroke" }.Concat(e.Header.Axes))})" : "stroke";
-                var state = e.UnlockedForGood ? "unlocked for good"
-                          : e.OfflineUntil == null ? "no license on this PC yet, press Sync"
-                          : e.OfflineUntil <= now ? "offline time ran out, press Sync"
-                          : $"offline until {e.OfflineUntilText}";
-                _list.Items.Add(new System.Windows.Controls.ListBoxItem
-                {
-                    Content = $"{e.Header.Title}   ·   {kind}   ·   {state}",
-                    ToolTip = e.Path,
-                });
-            }
-            if (_list.Items.Count == 0)
-                _list.Items.Add(new System.Windows.Controls.ListBoxItem { Content = "Nothing here yet. Sign in with the Paidscripts Helper.", IsEnabled = false });
+            catch { }
+            base.Dispose(disposing);
         }
-        catch (Exception e)
+
+        // Playing ---------------------------------------------------------------------
+
+        protected override void HandleMessage(PostScriptSearchMessage message)
         {
-            _passText.Text = "The player data folder could not be used: " + e.Message;
+            _lastMedia = message.MediaResource;
+            Unlock(message.MediaResource, message);
+        }
+
+        /// <summary>Opens the locked script for the video that is already loaded again (after Sync, sign-in or "Reload scripts").</summary>
+        internal void ReloadCurrent()
+        {
+            var media = _lastMedia;
+            if (media == null)
+                _settings.SetStatus("No video is loaded yet.", false);
+            else
+                Unlock(media, null);
+        }
+
+        void Unlock(MediaResourceInfo media, PostScriptSearchMessage search)
+        {
+            if (media == null)
+                return;
+            var gen = Interlocked.Increment(ref _generation);
+            _plays.Start(null);
+            var data = _settings.Data;
+            try
+            {
+                var path = data.FindForVideo(media.Name, media.IsFile ? media.Source : null, _settings.Shared.ScriptFolders);
+                if (path == null)
+                {
+                    if (search != null)
+                        WatchTaggedScript(search);
+                    return;
+                }
+                var unlocked = data.Open(path);
+                var scripts = ToResources(unlocked, path, out var skipped);
+                if (gen != Volatile.Read(ref _generation) || scripts.Count == 0)
+                    return;
+                PublishMessage(new ChangeScriptMessage(scripts));
+                _playSource = "funlock";
+                _plays.Start(unlocked.Header, unlocked.Axes.TryGetValue("main", out var stroke) ? stroke : null);
+                var axes = string.Join(", ", scripts.Keys.Select(a => a.Name));
+                _settings.SetStatus($"Playing '{unlocked.Header.Title}' from memory ({axes})."
+                    + (skipped.Count > 0 ? $" Not used by your device settings: {string.Join(", ", skipped)}." : ""), false);
+            }
+            catch (LockError e)
+            {
+                _settings.SetStatus(e.Message + (data.HasPass ? "" : " Open the Paidscripts Helper to sign in."), true);
+            }
+            catch (Exception e)
+            {
+                _settings.SetStatus("Could not open the locked script: " + e.Message, true);
+            }
+        }
+
+        // Counting plays (half of the script's moving parts actually played = one play) --
+
+        protected override void HandleMessage(MediaPlayingChangedMessage message) { _plays.Playing(message.IsPlaying); CheckPlay(); }
+        protected override void HandleMessage(MediaDurationChangedMessage message) { if (message.Duration is TimeSpan d) _plays.Duration(d); }
+        protected override void HandleMessage(MediaSpeedChangedMessage message) => _plays.Speed(message.Speed);
+        protected override void HandleMessage(MediaPositionChangedMessage message) { if (message.Position is TimeSpan p) { _plays.Position(p); CheckPlay(); } }
+        protected override void HandleMessage(MediaPathChangedMessage message)
+        {
+            if (message.Path != null) return;
+            _lastMedia = null;
+            _plays.Start(null);
+        }
+
+        /// <summary>A normal .funscript from paidscripts.fun (not locked) whose scripter allowed play counting
+        /// carries a small "paidscripts" tag. Count those the same way.</summary>
+        void WatchTaggedScript(PostScriptSearchMessage message)
+        {
+            try
+            {
+                if (!_settings.Shared.SharePlays || message.Scripts == null) return;
+                var stroke = AxisFor("*") ?? AxisFor("stroke");
+                var res = stroke != null && message.Scripts.TryGetValue(stroke, out var r) ? r : message.Scripts.Values.FirstOrDefault();
+                if (res?.Source == null || res.Name == null) return;
+                var file = new System.IO.FileInfo(System.IO.Path.Combine(res.Source, res.Name));
+                if (!file.Exists || file.Length > 64L * 1024 * 1024) return;
+                var text = System.IO.File.ReadAllText(file.FullName);
+                var tag = PlayTag.Read(text);
+                if (tag == null) return;
+                _playSource = "tagged";
+                _plays.Start(tag, text);
+            }
+            catch { }
+        }
+
+        void CheckPlay()
+        {
+            var played = _plays.Check();
+            if (played == null) return;
+            try
+            {
+                var shared = _settings.Shared;
+                if (!shared.SharePlays) return; // "Help rank popular scripts" is off: nothing is kept or sent
+                var data = _settings.Data;
+                PlayLog.Record(data, played, _playSource);
+                var token = _token;
+                if (data.HasPass)
+                    _ = Task.Run(async () =>
+                    {
+                        try { await new SiteClient(shared.SiteUrl, data).SendPlays(null, token); }
+                        catch { }
+                    });
+            }
+            catch { }
+        }
+
+        static DeviceAxis AxisFor(string funscriptName) =>
+            DeviceAxis.All.FirstOrDefault(a => a.FunscriptNames.Any(n => string.Equals(n, funscriptName, StringComparison.OrdinalIgnoreCase)))
+            ?? DeviceAxis.All.FirstOrDefault(a => string.Equals(a.Name, funscriptName, StringComparison.OrdinalIgnoreCase));
+
+        static Dictionary<DeviceAxis, IScriptResource> ToResources(UnlockedScript unlocked, string path, out List<string> skipped)
+        {
+            var result = new Dictionary<DeviceAxis, IScriptResource>();
+            skipped = new List<string>();
+            var stem = PlayerData.Stem(unlocked.Header.FileName ?? System.IO.Path.GetFileName(path));
+            var source = System.IO.Path.GetDirectoryName(path);
+            foreach (var (axisName, json) in unlocked.Axes.OrderBy(a => a.Key == "main" ? 0 : 1))
+            {
+                var name = axisName == "main" ? $"{stem}.funscript" : $"{stem}.{axisName}.funscript";
+                var read = FunscriptReader.Default.FromText(name + " (Paidscripts)", source, json);
+                if (!read.IsSuccess)
+                    continue;
+                if (read.IsMultiAxis)
+                {
+                    foreach (var (axis, res) in read.Resources)
+                        result.TryAdd(axis, res);
+                    continue;
+                }
+                var target = axisName == "main" ? AxisFor("*") ?? AxisFor("stroke") : AxisFor(axisName);
+                if (target == null || !result.TryAdd(target, read.Resource))
+                    skipped.Add(axisName);
+            }
+            return result;
+        }
+    }
+
+    /// <summary>The plugin's saved setting and its panel in MultiFunPlayer's Plugins tab.
+    /// This one object lives as long as the plugin file is loaded, also while the plugin is stopped.</summary>
+    [JsonObject(MemberSerialization.OptIn)]
+    public class PaidscriptsSettings : PluginSettingsBase
+    {
+        /// <summary>Empty means the usual place, the same one the Paidscripts Helper uses.</summary>
+        [JsonProperty] public string DataFolder { get; set; } = "";
+
+        /// <summary>Press play for the user when MultiFunPlayer opens (AIR 2026-12-02). On unless turned off in the panel.</summary>
+        [JsonProperty] public bool AutoStart { get; set; } = true;
+
+        internal PaidscriptsPlugin Running { get; set; }
+
+        readonly object _gate = new();
+        PlayerData _data;
+        System.IO.FileSystemWatcher _watcher;
+        System.Threading.Timer _debounce;
+        string _status = "Press Start so locked scripts open. Then pick a video.";
+        bool _statusIsProblem;
+
+        System.Windows.Controls.TextBlock _statusText, _passText;
+        System.Windows.Controls.ListBox _list;
+
+        string Folder => string.IsNullOrWhiteSpace(DataFolder) ? PlayerData.DefaultFolder : DataFolder.Trim();
+
+        internal PlayerData Data
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    if (_data == null)
+                    {
+                        _data = new PlayerData(Folder);
+                        Watch(_data.Root);
+                    }
+                    return _data;
+                }
+            }
+        }
+
+        internal SharedSettings Shared => SharedSettings.Load(Data.Root);
+
+        public override void HandleSettings(JObject settings, SettingsAction action)
+        {
+            base.HandleSettings(settings, action);
+            if (action == SettingsAction.Loading)
+            {
+                _settingsLoaded = true;
+                Execute.OnUIThread(() => { if (_autoStartBox != null) _autoStartBox.IsChecked = AutoStart; });
+                lock (_gate)
+                {
+                    _watcher?.Dispose();
+                    _watcher = null;
+                    _data = null;
+                }
+                Execute.OnUIThread(RefreshView);
+            }
+        }
+
+        // When the helper signs in, syncs or signs out, reload by ourselves.
+        void Watch(string root)
+        {
+            try
+            {
+                _watcher?.Dispose();
+                _watcher = new System.IO.FileSystemWatcher(root) { IncludeSubdirectories = true, EnableRaisingEvents = true };
+                System.IO.FileSystemEventHandler changed = (_, e) =>
+                {
+                    var name = e.Name ?? "";
+                    if (name == "pass.json" || name.StartsWith("licenses") || name.StartsWith("library") || name.EndsWith("final-unlock.json") || name == "settings.json")
+                        (_debounce ??= new System.Threading.Timer(_ => OnDataChanged())).Change(800, System.Threading.Timeout.Infinite);
+                };
+                _watcher.Changed += changed;
+                _watcher.Created += changed;
+                _watcher.Deleted += changed;
+            }
+            catch { }
+        }
+
+        // Starting by itself -----------------------------------------------------------
+        // MultiFunPlayer never starts plugins by itself and has no setting for it. Its plug list keeps one
+        // "container" per plugin file with a public Start(), the same one its play button calls. Once this
+        // file is compiled and its settings are loaded, find our own container (the one showing this panel)
+        // and call Start() once. Only ever touches our own plugin. If MultiFunPlayer changes inside,
+        // nothing breaks: the plugin just waits for the play button like before.
+
+        bool _settingsLoaded, _autoStartDone;
+        System.Threading.Timer _autoStartTimer;
+        System.Windows.UIElement _view;
+        System.Windows.Controls.CheckBox _autoStartBox;
+        int _autoStartTries;
+
+        void BeginAutoStart()
+        {
+            _autoStartTimer = new System.Threading.Timer(_ => Execute.OnUIThread(TryAutoStart), null, 500, 500);
+        }
+
+        void TryAutoStart()
+        {
+            if (_autoStartDone) return;
+            if (++_autoStartTries > 240) { StopAutoStart(); return; } // gave up after about 2 minutes
+            if (!_settingsLoaded) return;
+            if (!AutoStart) { StopAutoStart(); return; }
+            try
+            {
+                var root = System.Windows.Application.Current?.MainWindow?.DataContext;
+                var plugins = root?.GetType().GetProperty("Plugin")?.GetValue(root);
+                var containers = plugins?.GetType().GetProperty("Containers")?.GetValue(plugins) as System.Collections.IEnumerable;
+                if (containers == null) return;
+                foreach (var pair in containers)
+                {
+                    var container = pair?.GetType().GetProperty("Value")?.GetValue(pair);
+                    var type = container?.GetType();
+                    if (type == null || !ReferenceEquals(type.GetProperty("SettingsView")?.GetValue(container), _view)) continue;
+                    var state = type.GetProperty("State")?.GetValue(container)?.ToString();
+                    if (state == "Compiling") return;                 // not ready yet, try again shortly
+                    if (state == "Idle" && type.GetProperty("CanStart")?.GetValue(container) is true)
+                        type.GetMethod("Start", Type.EmptyTypes)?.Invoke(container, null);
+                    StopAutoStart();                                  // started, or the user already did something: done
+                    return;
+                }
+            }
+            catch { StopAutoStart(); }
+        }
+
+        void StopAutoStart()
+        {
+            _autoStartDone = true;
+            _autoStartTimer?.Dispose();
+            _autoStartTimer = null;
+        }
+
+        /// <summary>players\multifunplayer.alive in the data folder holds the time the plugin last said it is running.</summary>
+        internal void Heartbeat(bool running)
+        {
+            try
+            {
+                var dir = System.IO.Path.Combine(Data.Root, "players");
+                var file = System.IO.Path.Combine(dir, "multifunplayer.alive");
+                if (running)
+                {
+                    System.IO.Directory.CreateDirectory(dir);
+                    System.IO.File.WriteAllText(file, DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
+                }
+                else if (System.IO.File.Exists(file))
+                    System.IO.File.Delete(file);
+            }
+            catch { }
+        }
+
+        void OnDataChanged()
+        {
+            try { Data.Forget(); } catch { }
+            Execute.OnUIThread(RefreshView);
+            Running?.ReloadCurrent();
+        }
+
+        void Reload()
+        {
+            var plugin = Running;
+            if (plugin == null)
+                SetStatus("The plugin is stopped. Press Start first.", true);
+            else
+                plugin.ReloadCurrent();
+        }
+
+        // Syncing (uses the helper's sign-in) -----------------------------------------
+
+        internal async Task SyncAsync(CancellationToken token)
+        {
+            SetStatus("Syncing...", false);
+            try
+            {
+                var s = Shared;
+                var r = await new SiteClient(s.SiteUrl, Data).Sync(s.Want, token);
+                SetStatus($"Synced {r.Licenses} script(s), {r.Files.Count} new locked file(s)."
+                    + (r.Problems.Count > 0 ? " Problems: " + string.Join(" ", r.Problems) : ""), r.Problems.Count > 0);
+                Running?.ReloadCurrent();
+            }
+            catch (LockError e) { SetStatus(e.Message + (Data.HasPass ? "" : " Open the Paidscripts Helper to sign in."), true); }
+            catch (Exception e) { SetStatus("Something went wrong: " + e.Message, true); }
+            Execute.OnUIThread(RefreshView);
+        }
+
+        internal void OpenHelper()
+        {
+            var exe = Shared.HelperPath;
+            try
+            {
+                if (!string.IsNullOrEmpty(exe) && System.IO.File.Exists(exe))
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true });
+                else
+                    SetStatus("The Paidscripts Helper is not on this PC yet (or it moved). Download it from the site and open it once.", true);
+            }
+            catch (Exception e) { SetStatus("Could not open the Paidscripts Helper: " + e.Message, true); }
+        }
+
+        // The panel -------------------------------------------------------------------
+
+        internal void SetStatus(string text, bool problem)
+        {
+            _status = text;
+            _statusIsProblem = problem;
+            Execute.OnUIThread(() =>
+            {
+                if (_statusText == null) return;
+                _statusText.Text = _status;
+                if (_statusIsProblem) _statusText.Foreground = System.Windows.Media.Brushes.IndianRed;
+                else _statusText.ClearValue(System.Windows.Controls.TextBlock.ForegroundProperty);
+            });
+        }
+
+        public override System.Windows.UIElement CreateView()
+        {
+            System.Windows.Controls.Button Button(string text, Action onClick)
+            {
+                var b = new System.Windows.Controls.Button { Content = text, Margin = new System.Windows.Thickness(0, 0, 8, 8) };
+                b.Click += (_, _) => onClick();
+                return b;
+            }
+
+            _statusText = new System.Windows.Controls.TextBlock { TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 0, 0, 8) };
+            _passText = new System.Windows.Controls.TextBlock { TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 0, 0, 8), Opacity = 0.8 };
+            _list = new System.Windows.Controls.ListBox { MaxHeight = 260, Margin = new System.Windows.Thickness(0, 4, 0, 0) };
+
+            var buttons = new System.Windows.Controls.WrapPanel { Margin = new System.Windows.Thickness(0, 0, 0, 4) };
+            buttons.Children.Add(Button("Open Paidscripts Helper", OpenHelper));
+            buttons.Children.Add(Button("Sync", () => { _ = SyncAsync(CancellationToken.None); }));
+            buttons.Children.Add(Button("Reload scripts", Reload));
+            buttons.Children.Add(Button("Open library folder", () =>
+            {
+                try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Data.LibraryFolder + "\""); } catch { }
+            }));
+
+            _autoStartBox = new System.Windows.Controls.CheckBox { Content = "Start by itself when MultiFunPlayer opens", IsChecked = AutoStart, Margin = new System.Windows.Thickness(0, 0, 0, 8) };
+            _autoStartBox.Click += (_, _) => AutoStart = _autoStartBox.IsChecked == true;
+
+            var panel = new System.Windows.Controls.StackPanel { Margin = new System.Windows.Thickness(8) };
+            panel.Children.Add(_passText);
+            panel.Children.Add(buttons);
+            panel.Children.Add(_autoStartBox);
+            panel.Children.Add(_statusText);
+            panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "Your locked scripts", FontWeight = System.Windows.FontWeights.SemiBold });
+            panel.Children.Add(_list);
+
+            SetStatus(_status, _statusIsProblem);
+            RefreshView();
+            _view = panel;
+            BeginAutoStart();
+            return panel;
+        }
+
+        void RefreshView()
+        {
+            if (_list == null) return;
+            try
+            {
+                var d = Data;
+                try
+                {
+                    var p = d.CurrentPass();
+                    _passText.Text = $"Signed in as {p.Username} through the Paidscripts Helper. This PC works offline until {p.ExpiresText}.";
+                }
+                catch (LockError e) { _passText.Text = e.Message + " Sign in with the Paidscripts Helper."; }
+
+                _list.Items.Clear();
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                foreach (var e in d.Library(Shared.ScriptFolders))
+                {
+                    var kind = e.Header.IsMulti ? $"every axis ({string.Join(", ", new[] { "stroke" }.Concat(e.Header.Axes))})" : "stroke";
+                    var state = e.UnlockedForGood ? "unlocked for good"
+                              : e.OfflineUntil == null ? "no license on this PC yet, press Sync"
+                              : e.OfflineUntil <= now ? "offline time ran out, press Sync"
+                              : $"offline until {e.OfflineUntilText}";
+                    _list.Items.Add(new System.Windows.Controls.ListBoxItem
+                    {
+                        Content = $"{e.Header.Title}   ·   {kind}   ·   {state}",
+                        ToolTip = e.Path,
+                    });
+                }
+                if (_list.Items.Count == 0)
+                    _list.Items.Add(new System.Windows.Controls.ListBoxItem { Content = "Nothing here yet. Sign in with the Paidscripts Helper.", IsEnabled = false });
+            }
+            catch (Exception e)
+            {
+                _passText.Text = "The player data folder could not be used: " + e.Message;
+            }
         }
     }
 }

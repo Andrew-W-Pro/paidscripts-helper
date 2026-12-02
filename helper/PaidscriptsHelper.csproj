@@ -9,7 +9,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>PaidscriptsHelper</AssemblyName>
     <RootNamespace>Paidscripts.Helper</RootNamespace>
-    <Version>0.5.1</Version>
+    <Version>0.6.0</Version>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>

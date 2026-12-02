@@ -379,7 +379,7 @@ namespace Paidscripts.Helper
 
             foreach (var w in _watchers) w.Dispose();
             _watchers.Clear();
-            if (!_settings.SortAuto || !FlowRoots.Any()) return;
+            if (!_settings.SortAuto || !FlowRoots.Any() || !SignedIn) return;
             foreach (var folder in _settings.SortWatch.Where(Directory.Exists))
             {
                 try
@@ -406,7 +406,7 @@ namespace Paidscripts.Helper
 
         async Task SortWatched()
         {
-            if (!_settings.SortAuto || _sorting) { if (_sorting) Poke(); return; }
+            if (!_settings.SortAuto || !SignedIn || _sorting) { if (_sorting) Poke(); return; }
             var roots = FlowRoots.Select(r => Path.GetFullPath(r).TrimEnd('\\') + "\\").ToList();
             var files = _settings.SortWatch.Where(Directory.Exists).SelectMany(f => FileSorter.FilesIn(f, true))
                 .Where(f => !roots.Any(r => Path.GetFullPath(f).StartsWith(r, StringComparison.OrdinalIgnoreCase))).ToList();

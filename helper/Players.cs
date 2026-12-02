@@ -140,7 +140,14 @@ namespace Paidscripts.Helper
         public static void Install(string exePath)
         {
             Directory.CreateDirectory(PluginsFolder(exePath));
-            File.WriteAllText(InstalledPluginPath(exePath), EmbeddedPlugin());
+            // MultiFunPlayer only notices plugin files that are added, removed or renamed (not changed),
+            // so write the new one beside it, remove the old one, then rename the new one into place.
+            // That way an open MultiFunPlayer loads the new plugin by itself.
+            var path = InstalledPluginPath(exePath);
+            var temp = path + ".new";
+            File.WriteAllText(temp, EmbeddedPlugin());
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(temp, path);
         }
 
         public static void Remove(string exePath)

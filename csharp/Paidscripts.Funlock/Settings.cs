@@ -42,6 +42,8 @@ namespace Paidscripts.Funlock
         /// <summary>The players allowed to read scripts on the drive (full paths to their .exe).</summary>
         [JsonPropertyName("drive_players")] public List<string> DrivePlayers { get; set; } = new();
         [JsonPropertyName("start_with_windows")] public bool StartWithWindows { get; set; }
+        /// <summary>Where the helper window was when it last closed: x, y, width, height, and 1 if maximized. Empty the first time.</summary>
+        [JsonPropertyName("helper_window")] public List<int> HelperWindow { get; set; } = new();
 
         // The Handy --------------------------------------------------------------------------
         /// <summary>The Handy's connection key (from the Handy app), for its online sync.</summary>
@@ -65,6 +67,11 @@ namespace Paidscripts.Funlock
         /// <summary>The last stop: a folder for what no workflow can sort (no script or video partner, not on Paidscripts,
         /// no workflow takes it), in subfolders by reason. Empty means those files stay where they are. Used by manual sorts only.</summary>
         [JsonPropertyName("sort_leftovers")] public string SortLeftovers { get; set; } = "";
+
+        /// <summary>Game tools: one shared copy of EDI and CubiLink for every modded game. Empty means the default
+        /// (%LOCALAPPDATA%\Paidscripts\Tools). Game folders the person added on the Game tools page.</summary>
+        [JsonPropertyName("tools_folder")] public string ToolsFolder { get; set; } = "";
+        [JsonPropertyName("game_folders")] public List<string> GameFolders { get; set; } = new();
 
         /// <summary>The workflows, turning the older single settings into the first one if there are none yet.</summary>
         public List<SortWorkflow> EnsureWorkflows()

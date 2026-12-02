@@ -202,7 +202,7 @@ namespace Paidscripts.Helper
         void StartDrive()
         {
             _driveModel ??= new DriveModel(_data, () => _settings);
-            if (_settings.DriveFolders.Count == 0) return;
+            if (_settings.DriveFolders.Count == 0 || !SignedIn || DriveHost.Running) return;
             if (DriveHost.Start(_driveModel, () => _settings, OnDriveScriptOpened))
             {
                 SaveSettings(); // keeps the drive letter it got

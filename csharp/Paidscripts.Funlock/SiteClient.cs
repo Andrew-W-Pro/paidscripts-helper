@@ -99,21 +99,7 @@ namespace Paidscripts.Funlock
             return JsonDocument.Parse(text).RootElement.TryGetProperty("mock", out var m) && m.ValueKind == JsonValueKind.True;
         }
 
-        /// <summary>The real sign-in: opens EroScripts in the browser, the user clicks Authorize,
-        /// and the site checks who they are. The EroScripts key is not kept anywhere.</summary>
-        public async Task<PassInfo> SignInWithEroScripts(int days, Action<string> openBrowser, CancellationToken ct = default)
-        {
-            await EnsureServerKey(ct);
-            var apiKey = await EroScriptsSignIn.AuthorizeAsync(_data.ClientId, openBrowser, ct);
-            var text = await Send(HttpMethod.Post, "/api/player/sign-in", new Dictionary<string, object>
-            { ["device"] = _data.DevicePublicHex, ["days"] = days, ["api_key"] = apiKey, ["client_id"] = _data.ClientId }, ct);
-            apiKey = null;
-            _data.SavePass(text);
-            _data.Forget();
-            return _data.CurrentPass();
-        }
-
-        /// <summary>Sign in with a pairing code (EroScripts doesn't let apps use its own sign-in). The site gives a
+        /// <summary>Sign in with your Paidscripts account, using a pairing code. The site gives a
         /// short code; showCode gets it and the address to type it at (which can be opened in the browser). The
         /// person types it while signed in on the website, and this waits for the pass (up to 10 minutes).</summary>
         public async Task<PassInfo> SignInWithCode(int days, string app, Action<string, string> showCode, CancellationToken ct = default)

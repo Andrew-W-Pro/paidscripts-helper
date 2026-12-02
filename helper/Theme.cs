@@ -4,6 +4,8 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -12,6 +14,8 @@ namespace Paidscripts.Helper
     public static class Theme
     {
         public static readonly Color Bg = Hex("#0a101c");
+        /// <summary>Scripter-only things (Mod tools), so they stand apart from what everyone sees.</summary>
+        public static readonly Color Scripter = Hex("#f0b54a");
         public static readonly Color Bg2 = Hex("#0e1524");
         public static readonly Color Panel = Hex("#131b2c");
         public static readonly Color Panel2 = Hex("#1a2336");
@@ -221,6 +225,10 @@ namespace Paidscripts.Helper
     public sealed class NavItem : Control
     {
         public bool Selected { get; set; }
+        /// <summary>Needs a sign-in first: drawn faint with a lock note.</summary>
+        public bool Locked { get; set; }
+        /// <summary>Belongs to the item above (Mod tools under Game tools): indented, joined by a line, scripter color.</summary>
+        public bool Sub { get; set; }
         bool _hover;
 
         public NavItem(string text)
@@ -241,21 +249,49 @@ namespace Paidscripts.Helper
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Theme.Bg2);
-            var r = new RectangleF(10, 3, Width - 20, Height - 6);
+            var k = DeviceDpi / 96f;
+            var x0 = Sub ? (int)(22 * k) : 10;     // a sub item sits indented under the one above it
+            var r = new RectangleF(x0, 3, Width - x0 - 10, Height - 6);
+            if (Sub)
+            {
+                // An elbow line from the item above, so the two read as one group.
+                using var line = new Pen(Theme.Line, 2 * k);
+                float lx = 17 * k, mid = Height / 2f;
+                g.DrawLine(line, lx, 0, lx, mid);
+                g.DrawLine(line, lx, mid, x0 + 2, mid);
+            }
             if (Selected || _hover)
             {
                 using var path = Theme.Rounded(r, 9);
                 using var b = new SolidBrush(Selected ? Theme.Panel2 : Theme.Panel);
                 g.FillPath(b, path);
             }
+            var tint = Sub ? Theme.Scripter : Theme.Accent;
             if (Selected)
             {
-                using var bar = new SolidBrush(Theme.Accent);
-                using var bp = Theme.Rounded(new RectangleF(10, 11, 4, Height - 22), 2);
+                using var bar = new SolidBrush(tint);
+                using var bp = Theme.Rounded(new RectangleF(x0, Sub ? 9 : 11, 4, Height - (Sub ? 18 : 22)), 2);
                 g.FillPath(bar, bp);
             }
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(26, 0, Width - 30, Height), Selected ? Theme.Text : Theme.Muted,
+            var tx = x0 + 16;
+            var ink = Sub ? Theme.Scripter : Selected ? Theme.Text : Locked ? Theme.Faint : Theme.Muted;
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(tx, 0, Width - tx - 4, Height), ink,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine);
+            if (Locked)
+                TextRenderer.DrawText(g, "sign in first", Theme.Small, new Rectangle(tx, 0, Width - tx - 14, Height), Theme.Faint,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.SingleLine);
+            else if (Sub)
+            {
+                // A small "scripter" tag on the right.
+                var tag = "SCRIPTER";
+                var sz = TextRenderer.MeasureText(tag, Theme.SmallBold);
+                var tr = new RectangleF(Width - sz.Width - 22 * k, (Height - sz.Height - 2 * k) / 2f, sz.Width + 8 * k, sz.Height + 2 * k);
+                using var tp = Theme.Rounded(tr, 5);
+                using var tb = new Pen(Theme.Scripter);
+                g.DrawPath(tb, tp);
+                TextRenderer.DrawText(g, tag, Theme.SmallBold, Rectangle.Round(tr), Theme.Scripter,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
+            }
         }
     }
 
@@ -393,12 +429,50 @@ namespace Paidscripts.Helper
             Controls.Add(_bar);
             _bar.Scrolled += ScrollTo;
             content.SizeChanged += (_, _) => Arrange();
+            Hook(content);
+        }
+
+        // Every card on the page gets one width that follows the window (AIR 2026-12-02).
+        const int RightGap = 34;   // room on the right, scroll bar included, so widths do not jump when it shows
+        static readonly ConditionalWeakTable<Control, object> _hooked = new();
+        bool _fitting, _fitQueued;
+
+        void Hook(Control c)
+        {
+            if (_hooked.TryGetValue(c, out _)) return;
+            _hooked.Add(c, null);
+            c.ControlAdded += (_, e) => { Hook(e.Control); QueueFit(); };
+            foreach (Control ch in c.Controls) Hook(ch);
+        }
+
+        void QueueFit()
+        {
+            if (_fitQueued || !IsHandleCreated) return;
+            _fitQueued = true;
+            BeginInvoke(new Action(() => { _fitQueued = false; FitWidths(); }));
+        }
+
+        /// <summary>The width the page needs at least (its widest card as built).</summary>
+        public int NaturalWidth() => WidthFit.Floor(Content);
+
+        void FitWidths()
+        {
+            if (_fitting || Width <= 0) return;
+            _fitting = true;
+            try
+            {
+                var w = Math.Max(Width - Left0 - RightGap, WidthFit.Floor(Content));
+                Content.SuspendLayout();
+                WidthFit.Fit(Content, w);
+                Content.ResumeLayout(true);
+            }
+            finally { _fitting = false; }
         }
 
         public void AddCorner(Control c) { Corner = c; Controls.Add(c); c.BringToFront(); Arrange(); }
 
-        protected override void OnResize(EventArgs e) { base.OnResize(e); Arrange(); }
-        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); Arrange(); }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); FitWidths(); Arrange(); }
+        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Visible) FitWidths(); Arrange(); }
 
         public void ScrollBy(int delta) => ScrollTo(_offset + delta);
 
@@ -430,6 +504,118 @@ namespace Paidscripts.Helper
         }
     }
 
+    /// <summary>Stretches cards, lists, text boxes and wrapping text on a page to one shared width.
+    /// Nothing gets narrower than it was built, so small windows look like before.</summary>
+    public static class WidthFit
+    {
+        sealed class Nat { public int W, Max, LastCol = -1; }
+        static readonly ConditionalWeakTable<Control, Nat> _nat = new();
+        const int MaxText = 900;   // long lines are hard to read, so text wraps at this even on a wide window
+
+        static bool IsCardRow(Control c) =>
+            c is FlowLayoutPanel f && c is not Card && f.FlowDirection == FlowDirection.LeftToRight && f.Controls.OfType<Card>().Any();
+
+        static bool IsStack(Control c) => c is FlowLayoutPanel f && c is not Card && f.FlowDirection == FlowDirection.TopDown;
+
+        static Nat NatOf(Control c)
+        {
+            if (_nat.TryGetValue(c, out var n)) return n;
+            n = new Nat
+            {
+                W = c is Card || IsCardRow(c) ? c.GetPreferredSize(Size.Empty).Width : c.Width,
+                Max = c.MaximumSize.Width,
+            };
+            if (c is ListView lv && lv.Columns.Count > 0) n.LastCol = lv.Columns[lv.Columns.Count - 1].Width;
+            _nat.Add(c, n);
+            return n;
+        }
+
+        static bool Stretchy(Control c) =>
+            c is ListView || (c is TextBoxBase t && t.Multiline) ||
+            (!c.AutoSize && c is not ButtonBase && c is not ListBox && c is not ComboBox && c is not UpDownBase && c is not FlowLayoutPanel && NatOf(c).W >= 480);
+
+        /// <summary>The narrowest the column can be: its widest card, list or wide box as built.</summary>
+        public static int Floor(Control col)
+        {
+            var m = 0;
+            foreach (Control c in col.Controls)
+            {
+                int w;
+                if (c is Card || IsCardRow(c) || Stretchy(c)) w = NatOf(c).W;
+                else if (IsStack(c)) w = Floor(c);
+                else continue;
+                m = Math.Max(m, w + c.Margin.Horizontal);
+            }
+            return m;
+        }
+
+        public static void Fit(Control col, int w)
+        {
+            foreach (Control c in col.Controls)
+            {
+                var avail = w - c.Margin.Horizontal;
+                if (c is Card card)
+                {
+                    var cw = Math.Max(avail, NatOf(card).W);
+                    SetCardWidth(card, cw);
+                    Fit(card, cw - card.Padding.Horizontal);
+                }
+                else if (IsCardRow(c))
+                {
+                    // A row like Players: the last card takes what the others leave.
+                    var last = c.Controls.OfType<Card>().Last();
+                    var others = 0;
+                    foreach (Control o in c.Controls) if (o != last && o.Visible) others += (o.AutoSize ? o.GetPreferredSize(Size.Empty).Width : o.Width) + o.Margin.Horizontal;
+                    var lw = Math.Max(avail - others - last.Margin.Horizontal, NatOf(last).W);
+                    SetCardWidth(last, lw);
+                    Fit(last, lw - last.Padding.Horizontal);
+                }
+                else if (IsStack(c)) Fit(c, avail);
+                else if (c is FlowLayoutPanel f)
+                {
+                    var n = NatOf(f);
+                    if (n.Max > 0) { var mw = Math.Max(n.Max, avail); if (f.MaximumSize.Width != mw) f.MaximumSize = new Size(mw, 0); }
+                    else StretchBoxInRow(f, avail);
+                }
+                else if (Stretchy(c))
+                {
+                    var n = NatOf(c);
+                    var nw = Math.Max(avail, n.W);
+                    if (c.Width == nw) continue;
+                    c.Width = nw;
+                    if (c is ListView lv && n.LastCol >= 0 && lv.Columns.Count > 0)
+                        lv.Columns[lv.Columns.Count - 1].Width = n.LastCol + nw - n.W;
+                }
+                else if (c.AutoSize && NatOf(c).Max > 0)
+                {
+                    var mw = Math.Max(NatOf(c).Max, Math.Min(avail, MaxText));
+                    if (c.MaximumSize.Width != mw) c.MaximumSize = new Size(mw, 0);
+                }
+            }
+        }
+
+        /// <summary>A row with a long one-line box (a path or an address): the box takes the room the row has left.</summary>
+        static void StretchBoxInRow(FlowLayoutPanel row, int avail)
+        {
+            var box = row.Controls.OfType<TextBox>().FirstOrDefault(t => !t.Multiline && NatOf(t).W >= 400);
+            if (box == null) return;
+            var others = 0;
+            foreach (Control o in row.Controls)
+                if (o != box && o.Visible) others += (o.AutoSize ? o.GetPreferredSize(Size.Empty).Width : o.Width) + o.Margin.Horizontal;
+            var bw = Math.Max(NatOf(box).W, avail - row.Padding.Horizontal - others - box.Margin.Horizontal - 2);
+            if (box.Width != bw) box.Width = bw;
+        }
+
+        static void SetCardWidth(Card c, int w)
+        {
+            if (c.MinimumSize.Width == w && c.MaximumSize.Width == w) return;
+            var h = c.MinimumSize.Height;
+            c.MaximumSize = Size.Empty;
+            c.MinimumSize = new Size(w, h);
+            c.MaximumSize = new Size(w, 0);
+        }
+    }
+
     /// <summary>Sends the mouse wheel to the page under the mouse, so pages scroll without being clicked first.</summary>
     public sealed class WheelToPage : IMessageFilter
     {
@@ -441,6 +627,7 @@ namespace Paidscripts.Helper
             var under = Control.FromChildHandle(WindowFromPoint(Cursor.Position));
             if (under is ComboBox cb && cb.DroppedDown) return false;
             if (under is NumericUpDown || under?.Parent is NumericUpDown) return false;
+            if (under is ListView { VirtualMode: true } own && own.VirtualListSize * 30 > own.ClientSize.Height) return false; // long lists scroll by themselves
             for (var c = under; c != null; c = c.Parent)
                 if (c is ScrollHost host)
                 {

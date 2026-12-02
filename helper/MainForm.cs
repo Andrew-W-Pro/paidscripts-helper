@@ -50,8 +50,8 @@ namespace Paidscripts.Helper
         // Sign in
         readonly Label _who = Theme.Heading(""), _whoDetail = Theme.Label(""), _mode = Theme.Label(""), _signStatus = Theme.Label("", null, Theme.Text);
         readonly TextBox _name = Theme.Input(220);
-        readonly Label _nameLabel = Inline("EroScripts name");
-        readonly PsButton _signIn = new("Sign in with EroScripts", true), _cancel = new("Cancel"), _signOut = new("Sign out on this PC");
+        readonly Label _nameLabel = Inline("Test name");
+        readonly PsButton _signIn = new("Sign in with Paidscripts", true), _cancel = new("Cancel"), _signOut = new("Sign out on this PC");
         readonly NumericUpDown _days = new() { Minimum = 7, Maximum = 30, Value = 30, Width = 64, BackColor = Theme.Panel2, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
         readonly FlowLayoutPanel _nameRow = Row();
 
@@ -64,7 +64,8 @@ namespace Paidscripts.Helper
 
         // My scripts
         readonly ListView _list = DarkList();
-        readonly FlowLayoutPanel _pills = Row();
+        readonly FlowLayoutPanel _pills = PillRow();
+        static FlowLayoutPanel PillRow() { var r = Row(); r.MaximumSize = new Size(840, 0); return r; }
         readonly Label _listEmpty = Theme.Label("", null, Theme.Muted, 760);
         readonly PsButton _sync = new("Sync now", true, small: true);
         readonly Label _syncStatus = Theme.Label("", Theme.Small, Theme.Muted, 760);
@@ -105,8 +106,19 @@ namespace Paidscripts.Helper
             AddPage("Players", PlayersPage());
             AddPage("My scripts", ScriptsPage());
             AddPage("Sort files", SortPage());
+            AddPage("Game tools", GamesPage());
+            AddPage("Mod tools", ModsPage());   // scripters only, shown once the site says so
             AddPage("Settings", SettingsPage());
+            var modNav = _pages.First(p => p.nav.Text == "Mod tools").nav;
+            modNav.Sub = true;          // drawn under Game tools in the scripter color, so they read as one group
+            modNav.Height = 36;
+            modNav.Visible = false;
+            FitNav(modNav.Parent);
             Show(0);
+            // The pass can run out while the helper is open: check now and then.
+            var gateTimer = new System.Windows.Forms.Timer { Interval = 5 * 60 * 1000 };
+            gateTimer.Tick += (_, _) => { if (SignedIn != _wasSignedIn) RefreshAccount(); };
+            gateTimer.Start();
 
             HandleCreated += (_, _) => Theme.DarkTitleBar(this);
             SetUpTray(startHidden);
@@ -122,6 +134,7 @@ namespace Paidscripts.Helper
             };
             FormClosing += (_, e) =>
             {
+                if (Visible) RememberWindow();
                 // While the drive is on, closing the window keeps the helper running by the clock.
                 if (!_quitting && e.CloseReason == CloseReason.UserClosing && DriveHost.Running)
                 {
@@ -134,6 +147,70 @@ namespace Paidscripts.Helper
                 _tray?.Dispose();
                 _data.Forget();
             };
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            FitToScreen();
+        }
+
+        /// <summary>Opens where and how big it was when it last closed (AIR 2026-12-02). The first time, it opens wide
+        /// enough for every page (measured at this screen's text size) and about half as tall, never bigger than the screen.</summary>
+        void FitToScreen()
+        {
+            try
+            {
+                var saved = _settings.HelperWindow;
+                if (saved is { Count: >= 4 } && saved[2] >= MinimumSize.Width && saved[3] >= MinimumSize.Height)
+                {
+                    var r = new Rectangle(saved[0], saved[1], saved[2], saved[3]);
+                    // Only if a good part of it is still on a screen (a monitor may have been unplugged).
+                    if (Screen.AllScreens.Any(s => { var i = Rectangle.Intersect(s.WorkingArea, r); return i.Width >= 200 && i.Height >= 120; }))
+                    {
+                        StartPosition = FormStartPosition.Manual;
+                        Bounds = r;
+                        if (saved.Count >= 5 && saved[4] == 1) WindowState = FormWindowState.Maximized;
+                        return;
+                    }
+                }
+
+                var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+                var k = DeviceDpi / 96f;
+                var side = Controls.OfType<Panel>().First(p => p.Dock == DockStyle.Left);
+                int needW = 0, needH = 0;
+                foreach (var (_, page) in _pages)
+                {
+                    var c = page is ScrollHost host ? host.Content : page;
+                    var s = c.GetPreferredSize(Size.Empty);
+                    needW = Math.Max(needW, page is ScrollHost h2 ? h2.NaturalWidth() : s.Width);
+                    needH = Math.Max(needH, s.Height);
+                }
+                var sideH = side.Controls.Cast<Control>().Sum(c => c.Height) + (int)(40 * k);
+                // Page margins (30 left, 24 top and bottom), room on the right and the scroll bar.
+                var w = Math.Max(side.Width + needW + (int)(30 * k + 60 * k), (int)(1020 * k));
+                var h = Math.Max(Math.Max(needH + (int)(48 * k + 16 * k), sideH), (int)(680 * k)) / 2;
+                h = Math.Max(h, Math.Max(sideH, MinimumSize.Height));
+                var frame = Size - ClientSize;
+                w = Math.Min(w + frame.Width, area.Width);
+                h = Math.Min(h + frame.Height, area.Height * 3 / 4);
+                StartPosition = FormStartPosition.Manual;
+                Bounds = new Rectangle(area.Left + (area.Width - w) / 2, area.Top + (area.Height - h) / 2, w, h);
+            }
+            catch { }
+        }
+
+        /// <summary>Keeps the window's place and size for next time.</summary>
+        void RememberWindow()
+        {
+            try
+            {
+                if (WindowState == FormWindowState.Minimized && RestoreBounds.Width <= 0) return;
+                var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                _settings.HelperWindow = new List<int> { r.X, r.Y, r.Width, r.Height, WindowState == FormWindowState.Maximized ? 1 : 0 };
+                SaveSettings();
+            }
+            catch { }
         }
 
         SiteClient Client => new(_settings.SiteUrl, _data);
@@ -165,7 +242,7 @@ namespace Paidscripts.Helper
                 TextRenderer.DrawText(g, "Helper", Theme.Small, new Point((int)(60 * k), (int)(56 * k)), Theme.Faint);
             };
 
-            var nav = new Panel { Dock = DockStyle.Top, Height = 5 * 44 + 10, BackColor = Theme.Bg2, Padding = new Padding(0, 6, 0, 0) };
+            var nav = new Panel { Dock = DockStyle.Top, Height = 10, BackColor = Theme.Bg2, Padding = new Padding(0, 6, 0, 0) };
             var foot = new Panel { Dock = DockStyle.Bottom, Height = 106, BackColor = Theme.Bg2, Padding = new Padding(22, 8, 12, 8) };
             _sideWho.Dock = DockStyle.Fill;
             foot.Controls.Add(_sideWho);
@@ -188,6 +265,10 @@ namespace Paidscripts.Helper
             catch { return null; }
         }
 
+        /// <summary>Makes the sidebar list exactly as tall as its visible rows.</summary>
+        void FitNav(Control navPanel) =>
+            navPanel.Height = _pages.Where(p => p.nav.Visible).Sum(p => p.nav.Height + 2) + 10;
+
         void AddPage(string title, Control page)
         {
             var navPanel = (Panel)Controls.OfType<Panel>().First(p => p.Dock == DockStyle.Left).Tag;
@@ -196,13 +277,47 @@ namespace Paidscripts.Helper
             item.Click += (_, _) => Show(index);
             navPanel.Controls.Add(item);
             item.BringToFront();
+            FitNav(navPanel); // one row per page, so a new page never pushes another one out of sight
             page.Visible = false;
             _content.Controls.Add(page);
             _pages.Add((item, page));
         }
 
+        // Everything except Sign in and Settings works only while this PC is signed in (AIR 2026-12-02),
+        // so the helper's extras (sorting, game tools, the drive...) can't be used on their own.
+        static readonly HashSet<string> OpenWithoutSignIn = new() { "Sign in", "Settings" };
+
+        bool SignedIn
+        {
+            get { try { _data.CurrentPass(); return true; } catch (LockError) { return false; } }
+        }
+
+        bool Gated(int index) => !OpenWithoutSignIn.Contains(_pages[index].nav.Text);
+
+        /// <summary>Locks or unlocks the pages, the download watcher and the drive to match the sign-in.</summary>
+        void ApplySignInGate()
+        {
+            var ok = SignedIn;
+            foreach (var (nav, _) in _pages) { nav.Locked = !ok && !OpenWithoutSignIn.Contains(nav.Text); nav.Invalidate(); }
+            var current = _pages.FindIndex(p => p.page.Visible);
+            if (!ok && current >= 0 && Gated(current)) Show(0);
+            RefreshWatch();
+            if (ok) StartDrive();
+            else if (DriveHost.Running) DriveHost.Stop();
+            _wasSignedIn = ok;
+        }
+
+        bool _wasSignedIn;
+
         void Show(int index)
         {
+            if (_pages[index].nav.Text == "Mod tools" && !ScripterTools) index = 0;
+            if (Gated(index) && !SignedIn)
+            {
+                index = 0;
+                _signStatus.Text = "Sign in first. The rest of the helper works once this PC is signed in to Paidscripts.";
+                _signStatus.ForeColor = Theme.Warn;
+            }
             for (var i = 0; i < _pages.Count; i++)
             {
                 _pages[i].page.Visible = i == index;
@@ -239,7 +354,7 @@ namespace Paidscripts.Helper
                     Row(Inline("Stay signed in for"), _days, Inline("days (7 to 30). After that, signing in again takes one click.")),
                     Row(_signIn, _cancel, _signOut), _signStatus),
                 CardOf(Theme.Label("Your privacy", Theme.Bold, Theme.Text),
-                    Theme.Label("Your EroScripts password never goes through Paidscripts or this helper. You type a short code on paidscripts.fun while you are signed in there, and this PC gets its own pass.", Theme.Small, Theme.Muted, 680),
+                    Theme.Label("Your password never goes through this helper. You type a short code on paidscripts.fun while you are signed in there, and this PC gets its own pass.", Theme.Small, Theme.Muted, 680),
                     Theme.Label("This PC's own key is sealed by Windows to your Windows account, so your sign-in cannot be copied to another PC.", Theme.Small, Theme.Muted, 680)));
 
             _cancel.Visible = false;
@@ -264,13 +379,29 @@ namespace Paidscripts.Helper
         {
             try { _testMode = await Client.IsTestMode(); }
             catch (LockError) { _testMode = null; }
+            string moved = null;
+            if (_testMode == null && !string.Equals(_settings.SiteUrl?.Trim().TrimEnd('/'), SharedSettings.DefaultSite, StringComparison.OrdinalIgnoreCase))
+            {
+                // An old site address (like the local test site) that no longer answers: use paidscripts.fun when it does.
+                try
+                {
+                    var live = await new SiteClient(SharedSettings.DefaultSite, _data).IsTestMode();
+                    moved = _settings.SiteUrl;
+                    _settings.SiteUrl = SharedSettings.DefaultSite;
+                    SaveSettings();
+                    _site.Text = _settings.SiteUrl;
+                    _testMode = live;
+                }
+                catch (LockError) { }
+            }
             if (_testMode == true)
-                _mode.Text = "The site is in test mode: type any EroScripts name and you are signed in as that person. Nothing is sent to EroScripts.";
+                _mode.Text = "The site is in test mode: type any test name and you are signed in as that person.";
             else if (_testMode == false)
                 _mode.Text = "Clicking Sign in shows a short code and opens paidscripts.fun/pair in your browser. Type the code there (signed in on the site), and this PC signs in by itself.";
             else
                 _mode.Text = $"Could not reach the site at {_settings.SiteUrl}. Scripts you already have still play. Check the site address under Settings.";
-            _nameRow.Visible = _testMode != false;
+            if (moved != null) _mode.Text = $"{moved} didn't answer, so the helper now uses {SharedSettings.DefaultSite}. " + _mode.Text;
+            _nameRow.Visible = _testMode == true;
         }
 
         async Task SignIn()
@@ -292,7 +423,7 @@ namespace Paidscripts.Helper
                 else
                 {
                     if (string.IsNullOrWhiteSpace(_name.Text))
-                        throw new LockError("Type an EroScripts name first. (In test mode any name works, for example DemoFan.)");
+                        throw new LockError("Type a test name first, for example DemoFan.");
                     p = await Client.SignInTestMode(_name.Text.Trim(), (int)_days.Value, ct);
                 }
                 var r = await Client.Sync(_settings.Want, ct);
@@ -341,6 +472,8 @@ namespace Paidscripts.Helper
                 _sideWho.Text = note != null ? "Please sign in again" : "Not signed in";
                 _signOut.Enabled = _data.HasPass;
             }
+            ApplySignInGate();
+            _ = RefreshMe();
         }
 
         // ---------------------------------------------------------------- Players
@@ -354,7 +487,7 @@ namespace Paidscripts.Helper
             _mfpPanel.Controls.Add(_mfpStatus);
 
             var detail = new Card { MinimumSize = new Size(560, 380) };
-            detail.Controls.AddRange(new Control[] { _playerName, _playerAbout, _mfpPanel, DrivePanel(), HandyPanel(), AskPanel() });
+            detail.Controls.AddRange(new Control[] { _playerName, _playerAbout, OpenPlayerRow(), _mfpPanel, DrivePanel(), HandyPanel(), AskPanel() });
 
             var listCard = new Card { Padding = new Padding(6), Margin = new Padding(0, 0, 16, 14) };
             listCard.Controls.Add(_players);
@@ -384,17 +517,23 @@ namespace Paidscripts.Helper
                 TextRenderer.DrawText(g, p.Name, Theme.Bold, new Rectangle(e.Bounds.X + 14, e.Bounds.Y, e.Bounds.Width - 100, e.Bounds.Height),
                     Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
                 var ask = p.Kind == PlayerKind.Ask;
-                var tag = ask ? "Ask" : p.Supported ? "Ready" : "Coming";
-                var tagColor = ask ? Theme.Accent : p.Supported ? Theme.Good : Theme.Muted;
+                // "Working" (green) while the player is actually running with Paidscripts; "Ready" (blue) when it can be used.
+                var working = _working.Contains(p.Name);
+                var tag = ask ? "Ask" : working ? "\u25CF Working" : p.Supported ? "Ready" : "Coming";
+                var tagColor = ask ? Theme.Muted : working ? Theme.Good : p.Supported ? Theme.Accent : Theme.Faint;
                 var tagSize = TextRenderer.MeasureText(tag, Theme.Small);
                 var tr = new RectangleF(e.Bounds.Right - tagSize.Width - 22, e.Bounds.Y + (e.Bounds.Height - 22) / 2f, tagSize.Width + 12, 22);
                 using (var tp = Theme.Rounded(tr, 11))
-                using (var tb = new SolidBrush(Color.FromArgb(ask ? 40 : p.Supported ? 40 : 30, tagColor)))
+                using (var tb = new SolidBrush(Color.FromArgb(working ? 55 : ask ? 30 : p.Supported ? 40 : 30, tagColor)))
                     g.FillPath(tb, tp);
                 TextRenderer.DrawText(g, tag, Theme.Small, Rectangle.Round(tr), tagColor,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
             _players.SelectedIndexChanged += (_, _) => { ShowPlayer(); _players.Invalidate(); };
+            var workingTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            workingTimer.Tick += (_, _) => RefreshWorking();
+            workingTimer.Start();
+            RefreshWorking();
             _players.SelectedIndex = 0;
 
             _mfpPath.Text = _settings.MultiFunPlayerPath ?? "";
@@ -431,8 +570,8 @@ namespace Paidscripts.Helper
                     MultiFunPlayer.Install(_settings.MultiFunPlayerPath);
                     RefreshMfp();
                     _mfpStatus.Text += MultiFunPlayer.IsRunning()
-                        ? " MultiFunPlayer is open, so it picks the plugin up by itself in a few seconds."
-                        : " Start MultiFunPlayer: a Paidscripts panel shows at the top of its window.";
+                        ? " MultiFunPlayer is open, so it picks the plugin up by itself in a few seconds. Then click the plug icon at the top right of MultiFunPlayer and press the play button next to Paidscripts."
+                        : " Open MultiFunPlayer, click the plug icon at the top right and press the play button next to Paidscripts. Do this each time you open MultiFunPlayer.";
                 }
                 catch (Exception e) { _mfpStatus.Text = "Could not set it up: " + e.Message; }
             };
@@ -455,7 +594,56 @@ namespace Paidscripts.Helper
             if (_drivePanel.Visible) RefreshDrivePlayer(p);
             _handyPanel.Visible = p.Kind == PlayerKind.Handy;
             _askPanel.Visible = p.Kind == PlayerKind.Ask;
+            RefreshOpenButton(p);
             if (_askPanel.Visible) _ = LoadRequests();
+        }
+
+        // ---------------------------------------------------------------- Which players are working right now
+
+        HashSet<string> _working = new();
+
+        /// <summary>Works out which players are running with Paidscripts right now, for the green "Working" tags.</summary>
+        void RefreshWorking()
+        {
+            if (!Visible || WindowState == FormWindowState.Minimized) return;
+            var now = new HashSet<string>();
+            var signedIn = SignedIn;
+            foreach (var p in Players.All)
+            {
+                try
+                {
+                    var on = signedIn && p.Kind switch
+                    {
+                        PlayerKind.Plugin => MultiFunPlayerAlive(),
+                        PlayerKind.Drive => DriveHost.Running && _settings.DrivePlayers.Any(x => p.Exes.Any(e => string.Equals(Path.GetFileName(x), e, StringComparison.OrdinalIgnoreCase)) && IsRunning(x)),
+                        PlayerKind.AnyDrive => DriveHost.Running && _settings.DrivePlayers.Any(x => !Players.All.Any(n => n.Exes.Any(e => string.Equals(Path.GetFileName(x), e, StringComparison.OrdinalIgnoreCase))) && IsRunning(x)),
+                        PlayerKind.Handy => OwnedForms.OfType<HandyPlayer>().Any(f => f.Visible),
+                        _ => false,
+                    };
+                    if (on) now.Add(p.Name);
+                }
+                catch { }
+            }
+            if (now.SetEquals(_working)) return;
+            _working = now;
+            _players.Invalidate();
+            if (_players.SelectedItem is PlayerInfo { Kind: PlayerKind.Plugin }) RefreshMfp();
+        }
+
+        /// <summary>The plugin writes the time to players\multifunplayer.alive every 30 seconds while it runs.</summary>
+        bool MultiFunPlayerAlive()
+        {
+            var f = Path.Combine(_data.Root, "players", "multifunplayer.alive");
+            if (!File.Exists(f) || !long.TryParse(File.ReadAllText(f).Trim(), out var t)) return false;
+            return DateTimeOffset.UtcNow.ToUnixTimeSeconds() - t < 90 && MultiFunPlayer.IsRunning();
+        }
+
+        static bool IsRunning(string exe)
+        {
+            var name = Path.GetFileNameWithoutExtension(exe);
+            var ps = Process.GetProcessesByName(name);
+            try { return ps.Length > 0; }
+            finally { foreach (var p in ps) p.Dispose(); }
         }
 
         void RefreshMfp()
@@ -475,7 +663,8 @@ namespace Paidscripts.Helper
             var mine = MultiFunPlayer.VersionOf(MultiFunPlayer.EmbeddedPlugin());
             if (have == 0) { _setUp.Text = "Set up"; _mfpStatus.Text = "Not set up yet. Click Set up to add the Paidscripts plugin to MultiFunPlayer."; }
             else if (have < mine) { _setUp.Text = "Update"; _mfpStatus.ForeColor = Theme.Warn; _mfpStatus.Text = $"Set up, but with an older plugin (version {have}). Click Update for version {mine}."; }
-            else { _setUp.Text = "Set up again"; _mfpStatus.ForeColor = Theme.Good; _mfpStatus.Text = $"Set up (plugin version {have}). Locked scripts play in MultiFunPlayer by themselves."; }
+            else if (_working.Contains("MultiFunPlayer")) { _setUp.Text = "Set up again"; _mfpStatus.ForeColor = Theme.Good; _mfpStatus.Text = $"Working: the Paidscripts plugin (version {have}) is running in MultiFunPlayer right now. Locked scripts play by themselves."; }
+            else { _setUp.Text = "Set up again"; _mfpStatus.ForeColor = Theme.Accent; _mfpStatus.Text = $"Set up (plugin version {have}). It starts by itself when you open MultiFunPlayer, and this says Working while it runs."; }
         }
 
         // ---------------------------------------------------------------- My scripts
@@ -493,7 +682,7 @@ namespace Paidscripts.Helper
             _pills.Tag = other;
 
             var page = Page("My scripts", "Your locked scripts, one folder at a time. Pick a folder to see what is in it.",
-                _syncStatus, _pills, _list, _listEmpty);
+                _syncStatus, _pills, ScriptSearchRow(), _list, _listEmpty);
             page.AddCorner(_sync);
             _sync.Click += async (_, _) => await SyncNow(quiet: false);
             return page;
@@ -574,35 +763,10 @@ namespace Paidscripts.Helper
             if (_unsaved != null)
                 AddPill(FolderName(_unsaved.Path) + " (not saved)", _unsaved, _unsaved.Path);
             _pills.Controls.Add((Control)_pills.Tag);
-            _pills.MaximumSize = new Size(840, 0);
             _pills.ResumeLayout();
 
-            // My scripts: what is in the folder being shown.
-            _list.BeginUpdate();
-            _list.Items.Clear();
-            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var root = Path.GetFullPath(_showing?.Path ?? _data.LibraryFolder);
-            var entries = _showing == null ? _data.Library() : _data.Library(new[] { _showing }, includeLibrary: false);
-            foreach (var e in entries)
-            {
-                var files = e.Header.IsMulti ? "every axis (" + (1 + e.Header.Axes.Count) + ")" : "stroke only";
-                var until = e.UnlockedForGood ? "unlocked for good"
-                          : e.OfflineUntil == null ? "no license yet, Sync"
-                          : e.OfflineUntil <= now ? "ran out, Sync to renew"
-                          : e.OfflineUntilText;
-                var rel = Path.GetRelativePath(root, Path.GetDirectoryName(Path.GetFullPath(e.Path)));
-                var where = rel == "." ? "(top of the folder)" : rel;
-                var color = e.UnlockedForGood || (e.OfflineUntil ?? 0) > now ? Theme.Text : Theme.Warn;
-                _list.Items.Add(new ListViewItem(new[] { e.Header.Title, files, until, where }) { ForeColor = color, ToolTipText = e.Path });
-            }
-            _list.EndUpdate();
-            FitHeight(_list);
-            _list.Visible = _list.Items.Count > 0;
-            _listEmpty.Visible = _list.Items.Count == 0;
-            _listEmpty.Text = _showing != null && !Directory.Exists(_showing.Path) ? "This folder is not there right now. Is the drive plugged in?"
-                            : _showing != null ? "No locked scripts in this folder" + (_showing.Subfolders ? " or its subfolders." : ".")
-                            : _data.HasPass ? "Nothing in your library yet. Press Sync now to fetch your scripts."
-                            : "Nothing here yet. Sign in, and your locked scripts come here by themselves.";
+            // My scripts: what is in the folder being shown (read in the background).
+            LoadScriptRows();
         }
 
         static string FolderName(string path)
