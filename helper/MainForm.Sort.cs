@@ -43,7 +43,7 @@ namespace Paidscripts.Helper
         int _flowIndex;
         readonly FlowLayoutPanel _flowPills = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 6), MaximumSize = new Size(700, 0) };
         readonly TextBox _flowName = Theme.Input(260);
-        readonly PsButton _flowEarlier = new("Try it earlier"), _flowDelete = new("Delete this workflow");
+        readonly PsButton _flowEarlier = new("Try it earlier"), _flowLater = new("Try it later"), _flowDelete = new("Delete this workflow");
         LevelLane _onlyLane, _notLane;
 
         List<SortWorkflow> Flows => _settings.EnsureWorkflows();
@@ -64,6 +64,12 @@ namespace Paidscripts.Helper
                 var f = Flow; Flows.RemoveAt(_flowIndex); _flowIndex--; Flows.Insert(_flowIndex, f);
                 SaveSettings(); RefreshFlows();
             };
+            _flowLater.Click += (_, _) =>
+            {
+                if (_flowIndex >= Flows.Count - 1) return;
+                var f = Flow; Flows.RemoveAt(_flowIndex); _flowIndex++; Flows.Insert(_flowIndex, f);
+                SaveSettings(); RefreshFlows();
+            };
             _flowDelete.Click += (_, _) =>
             {
                 if (Flows.Count <= 1) return;
@@ -72,9 +78,9 @@ namespace Paidscripts.Helper
                 SaveSettings(); RefreshFlows();
             };
             return CardOf(Theme.Heading("Workflows"),
-                Theme.Label("Make one workflow per kind of video, like Hentai in one folder and real videos in another. Each script goes to the first workflow (from the left) that takes it. Tags can be used in as many workflows as you like.", Theme.Small, Theme.Muted, 700),
+                Theme.Label("Make one workflow per kind of video, like Hentai in one folder and real videos in another. They are tried in order, 1 first: a script goes to the first workflow that takes it, and if that one does not, it moves on to the next. Use Try it earlier and Try it later to change the order. Tags can be used in as many workflows as you like.", Theme.Small, Theme.Muted, 700),
                 _flowPills,
-                Theme.Label("Name", Theme.Bold, Theme.Text), Row(_flowName), Row(_flowEarlier, _flowCopy, _flowDelete),
+                Theme.Label("Name", Theme.Bold, Theme.Text), Row(_flowName), Row(_flowEarlier, _flowLater, _flowCopy, _flowDelete),
                 Theme.Label("Takes scripts with any of these tags", Theme.Bold, Theme.Text), _onlyLane,
                 Theme.Label("But never scripts with these tags", Theme.Bold, Theme.Text), _notLane,
                 Theme.Label("Sorts into", Theme.Bold, Theme.Text), Row(_sortRoot, _sortRootBrowse));
@@ -106,6 +112,7 @@ namespace Paidscripts.Helper
             _flowPills.ResumeLayout();
             _flowName.Text = Flow.Name;
             _flowEarlier.Enabled = _flowIndex > 0;
+            _flowLater.Enabled = _flowIndex < Flows.Count - 1;
             _flowDelete.Enabled = Flows.Count > 1;
             _sortRoot.Text = Flow.Root ?? "";
             _sortUnknown.Checked = Flow.Unknown;
@@ -139,6 +146,7 @@ namespace Paidscripts.Helper
 
             var page = Page("Sort files", "Put your scripts and their videos into folders, using what Paidscripts knows about each script.",
                 workflows,
+                LeftoversCard(),
                 CardOf(Theme.Heading("Folder layout of this workflow"),
                     Theme.Label("Drag the levels into the order you want your folders in. Click a level below to add it, and the x on a level to take it away. A group like Series or Character uses the script's tag in that group (Series then Character makes Overwatch \\ Tracer). Single tags come from the list further down.", Theme.Small, Theme.Muted, 700),
                     _lane, _levelPool, _sortPreview, Row(_layoutClear), _sortUnknown),
@@ -273,7 +281,7 @@ namespace Paidscripts.Helper
             {
                 if (askFirst) SortSays($"Looking up {files.Count} files on Paidscripts...");
                 var client = Client;
-                var plan = await Task.Run(() => FileSorter.Plan(files, _settings, items => client.Lookup(items)));
+                var plan = await Task.Run(() => FileSorter.Plan(files, _settings, items => client.Lookup(items), null, useLeftovers: askFirst)); // the last stop is for sorts you start yourself
                 if (plan.Pairs == 0)
                 {
                     AddLeft(plan.Left);
@@ -283,20 +291,20 @@ namespace Paidscripts.Helper
                 if (askFirst)
                 {
                     var moves = plan.Moves.ToList();
-                    var sample = string.Join("\n", plan.Groups.Take(6).Select(g => $"  {g.Stem}  ->  {g.Workflow?.Name}: {Rel(g.Workflow?.Root ?? "", g.Target)}"));
+                    var sample = string.Join("\n", plan.Groups.Take(6).Select(g => (g.Workflow != null ? $"  {g.Stem}  ->  {g.Workflow.Name}: {Rel(g.Workflow.Root, g.Target)}" : $"  {g.Stem}  ->  Last stop: {g.Leftover}")));
                     var more = plan.Groups.Count > 6 ? $"\n  and {plan.Groups.Count - 6} more" : "";
                     var leftNote = plan.Left.Count > 0 ? $"\n\n{plan.Left.Count} file(s) don't line up and stay where they are." : "";
                     if (MessageBox.Show(this, $"Move {plan.Pairs} script(s) with their videos ({moves.Count} files)?\n\n{sample}{more}{leftNote}\n\nYou can undo this afterwards.",
                         "Sort files", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) { SortSays("Nothing was moved."); return null; }
                 }
-                var result = await Task.Run(() => FileSorter.Run(plan, SortLogs, (keepFolders ?? Array.Empty<string>()).Concat(_settings.SortWatch).Concat(FlowRoots)));
+                var result = await Task.Run(() => FileSorter.Run(plan, SortLogs, (keepFolders ?? Array.Empty<string>()).Concat(_settings.SortWatch).Concat(FlowRoots).Append(_settings.SortLeftovers)));
                 AddLeft(result.Left);
                 KeepSortedFolderFindable();
                 SortSays($"Sorted {result.PairsMoved} script(s) with their videos ({result.FilesMoved} files)." + (result.Left.Count > 0 ? $" {result.Left.Count} file(s) were left as they were." : ""), Theme.Good);
                 _data.Forget(); // players look again
                 return result;
             }
-            catch (LockError e) { SortSays(e.Message, Theme.Warn); return null; }
+            catch (LockError e) { if (e.SignedOut) SignedOutBySite(); SortSays(e.Message, Theme.Warn); return null; }
             finally { _sorting = false; RefreshSortLevels(); }
         }
 

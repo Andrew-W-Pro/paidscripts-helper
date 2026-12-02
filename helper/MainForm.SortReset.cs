@@ -25,7 +25,7 @@ namespace Paidscripts.Helper
             return CardOf(Theme.Heading("Start over or change your sorting"),
                 Theme.Label("Changed your mind about the folders? Pick one. Each one shows what will happen first, and Undo the last sort takes it back.", Theme.Small, Theme.Muted, 700),
                 Row(_resort),
-                Theme.Label("Moves everything already in your sorted folders straight into the layout above. Use it after you change levels, tags or workflows. Old folders that end up empty are removed.", Theme.Small, Theme.Faint, 700),
+                Theme.Label("Moves everything already in your sorted folders (and the last stop folder) straight into the layout above. Use it after you change levels, tags or workflows. Old folders that end up empty are removed.", Theme.Small, Theme.Faint, 700),
                 Row(_gather),
                 Theme.Label("A clean slate: takes every script and its video out of the sorted folders and puts them together in one plain folder you pick. Then set up your layout from the top and sort that folder again.", Theme.Small, Theme.Faint, 700),
                 Row(_undoAll),
@@ -67,13 +67,13 @@ namespace Paidscripts.Helper
         }
 
         List<string> SortedFiles() =>
-            FlowRoots.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(r => FileSorter.FilesIn(r, true)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            FlowRoots.Append(_settings.SortLeftovers).Where(r => !string.IsNullOrWhiteSpace(r) && Directory.Exists(r)).Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(r => FileSorter.FilesIn(r, true)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
         async Task Resort()
         {
             var files = SortedFiles();
             if (files.Count == 0) { SortSays("Your sorted folders are empty, so there is nothing to re-sort."); return; }
-            await SortNow(files, true, FlowRoots);
+            await SortNow(files, true, FlowRoots.Append(_settings.SortLeftovers).Where(r => !string.IsNullOrWhiteSpace(r)));
         }
 
         async Task Gather()
@@ -104,7 +104,7 @@ namespace Paidscripts.Helper
                 var leftNote = plan.Left.Count > 0 ? $"\n\n{plan.Left.Count} file(s) have a name that is already there, so they stay where they are." : "";
                 if (MessageBox.Show(this, $"Move {count} files ({plan.Pairs} script(s) and videos) out of your sorted folders into:\n\n  {into}\n\nEach script stays with its video. Folders that end up empty are removed.{leftNote}\n\nYou can undo this afterwards.",
                     "Unsort into one folder", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) { SortSays("Nothing was moved."); return; }
-                var result = await Task.Run(() => FileSorter.Run(plan, SortLogs, FlowRoots.Concat(_settings.SortWatch).Append(into)));
+                var result = await Task.Run(() => FileSorter.Run(plan, SortLogs, FlowRoots.Concat(_settings.SortWatch).Append(_settings.SortLeftovers).Append(into)));
                 AddLeft(result.Left);
                 if (!_settings.ScriptFolders.Any(f => SamePath(f.Path, into))) { _settings.ScriptFolders.Add(new ScriptFolder { Path = into, Subfolders = true }); SaveSettings(); } // players still find them
                 SortSays($"Gathered {result.FilesMoved} files into {into}. Set up your layout, then use Sort a folder on it to sort it again." + (result.Left.Count > 0 ? $" {result.Left.Count} file(s) were left as they were." : ""), Theme.Good);

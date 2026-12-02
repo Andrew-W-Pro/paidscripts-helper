@@ -309,6 +309,17 @@ namespace Paidscripts.Helper
             catch { Clipboard.SetText(url); MessageBox.Show("Your browser did not open. The sign-in address is copied: paste it into your browser."); }
         }
 
+        /// <summary>The site said this PC is signed out (or the account is banned): the pass is already dropped,
+        /// so show it everywhere. Background syncs stop by themselves, since they only run with a pass.</summary>
+        void SignedOutBySite()
+        {
+            if (InvokeRequired) { BeginInvoke(SignedOutBySite); return; }
+            RefreshAccount();
+            _signStatus.ForeColor = Theme.Warn;
+            _signStatus.Text = _data.SignedOutNote ?? "Please sign in again.";
+            RefreshScripts();
+        }
+
         void RefreshAccount()
         {
             try
@@ -322,10 +333,12 @@ namespace Paidscripts.Helper
             }
             catch (LockError e)
             {
-                _who.Text = _data.HasPass ? "Please sign in again" : "Not signed in";
+                // Signed out by the site (from the website's Account page, a pass that is no longer valid, or a ban).
+                var note = _data.SignedOutNote;
+                _who.Text = _data.HasPass || note != null ? "Please sign in again" : "Not signed in";
                 _who.ForeColor = Theme.Warn;
                 _whoDetail.Text = e.Message;
-                _sideWho.Text = "Not signed in";
+                _sideWho.Text = note != null ? "Please sign in again" : "Not signed in";
                 _signOut.Enabled = _data.HasPass;
             }
         }
@@ -694,7 +707,7 @@ namespace Paidscripts.Helper
             UseWaitCursor = !quiet;
             try { status.Text = await work(); status.ForeColor = Theme.Good; }
             catch (OperationCanceledException) { status.Text = "Stopped."; status.ForeColor = Theme.Muted; }
-            catch (LockError e) { if (!quiet || _data.HasPass) { status.Text = e.Message; status.ForeColor = Theme.Warn; } }
+            catch (LockError e) { if (!quiet || _data.HasPass || e.SignedOut) { status.Text = e.Message; status.ForeColor = Theme.Warn; } if (e.SignedOut) SignedOutBySite(); }
             catch (Exception e) { status.Text = "Something went wrong: " + e.Message; status.ForeColor = Theme.Bad; }
             finally { UseWaitCursor = false; }
         }

@@ -20,6 +20,14 @@ namespace Paidscripts.Funlock
     public sealed class LockError : Exception
     {
         public LockError(string message) : base(message) { }
+
+        /// <summary>The site's HTTP status, when the site answered with an error (0 otherwise).</summary>
+        public int Status { get; init; }
+        /// <summary>The site's error code, such as "banned", when it sent one.</summary>
+        public string Code { get; init; }
+        /// <summary>The site refused this device's pass (signed out on the website, pass no longer valid, or banned),
+        /// so the pass on this PC was dropped and the person needs to sign in again.</summary>
+        public bool SignedOut { get; init; }
     }
 
     public static class Canon

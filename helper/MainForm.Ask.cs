@@ -59,7 +59,7 @@ namespace Paidscripts.Helper
                 AskSays(r.Votes > 1 ? $"Someone already asked for {r.Name}, so your vote went to theirs. Thanks!" : $"Thanks! {r.Name} is on the list now.", Theme.Good);
                 await LoadRequests();
             }
-            catch (LockError e) { AskSays(e.Message, Theme.Warn); }
+            catch (LockError e) { if (e.SignedOut) SignedOutBySite(); AskSays(e.Message, Theme.Warn); }
             finally { _askBusy = false; _askSend.Enabled = true; }
         }
 
@@ -67,7 +67,7 @@ namespace Paidscripts.Helper
         {
             List<PlayerRequest> list;
             try { list = await Client.PlayerRequests(); }
-            catch (LockError e) { ShowRequests(null, "Could not load the list: " + e.Message); return; }
+            catch (LockError e) { if (e.SignedOut) SignedOutBySite(); ShowRequests(null, "Could not load the list: " + e.Message); return; }
             ShowRequests(list, null);
         }
 
@@ -90,7 +90,7 @@ namespace Paidscripts.Helper
             if (!_data.HasPass) { AskSays("Sign in first, so each person counts once.", Theme.Warn); return; }
             _askBusy = true;
             try { row.Update(await Client.VoteForPlayer(row.Request.Id, !row.Request.Mine)); AskSays(""); }
-            catch (LockError e) { AskSays(e.Message, Theme.Warn); }
+            catch (LockError e) { if (e.SignedOut) SignedOutBySite(); AskSays(e.Message, Theme.Warn); }
             finally { _askBusy = false; }
         }
     }

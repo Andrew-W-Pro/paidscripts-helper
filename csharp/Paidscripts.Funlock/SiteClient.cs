@@ -48,9 +48,21 @@ namespace Paidscripts.Funlock
                 var text = await res.Content.ReadAsStringAsync(ct);
                 if (!res.IsSuccessStatusCode)
                 {
-                    string msg = null;
+                    string msg = null, code = null;
                     try { msg = JsonDocument.Parse(text).RootElement.GetProperty("error").GetString(); } catch { }
-                    throw new LockError(msg ?? $"The site said {(int)res.StatusCode} {res.ReasonPhrase}.");
+                    try { code = JsonDocument.Parse(text).RootElement.GetProperty("code").GetString(); } catch { }
+                    var status = (int)res.StatusCode;
+                    // The site refused this device's pass: it was signed out on the website, is no longer valid,
+                    // or the account is banned. Treat this PC as signed out (licenses stay, but nothing opens
+                    // without a pass), so players stop and the helper asks to sign in again.
+                    var sentPass = body is IDictionary<string, object> d && d.ContainsKey("pass");
+                    if (sentPass && (status == 401 || (status == 403 && code == "banned")))
+                    {
+                        var note = code == "banned" ? (msg ?? "This account is banned from Paidscripts.") : "This PC was signed out. Please sign in again.";
+                        _data.DropPass(note);
+                        throw new LockError(msg ?? note) { Status = status, Code = code, SignedOut = true };
+                    }
+                    throw new LockError(msg ?? $"The site said {status} {res.ReasonPhrase}.") { Status = status, Code = code };
                 }
                 return text;
             }
@@ -164,7 +176,7 @@ namespace Paidscripts.Funlock
                             { ["pass"] = passObj, ["script_id"] = sid, ["item"] = v.GetProperty("item").GetInt32(), ["set"] = set, ["formats"] = LockedFile.ReadableVersions }, ct);
                             result.Files.Add(_data.SaveLocked(file));
                         }
-                        catch (LockError e) { result.Problems.Add($"{v.GetProperty("title").GetString()}: {e.Message}"); }
+                        catch (LockError e) when (!e.SignedOut) { result.Problems.Add($"{v.GetProperty("title").GetString()}: {e.Message}"); }
                     }
                 }
             }

@@ -3,7 +3,7 @@
 //
 // Made by build_plugin.py from players/csharp/Paidscripts.Funlock and
 // players/multifunplayer/PaidscriptsPlugin.part.cs. Edit those, not this file.
-// plugin-version: 8
+// plugin-version: 9
 
 //#r "System.Text.Json"
 //#r "System.Runtime.Numerics"
@@ -236,6 +236,14 @@ namespace Paidscripts.Funlock
     public sealed class LockError : Exception
     {
         public LockError(string message) : base(message) { }
+
+        /// <summary>The site's HTTP status, when the site answered with an error (0 otherwise).</summary>
+        public int Status { get; init; }
+        /// <summary>The site's error code, such as "banned", when it sent one.</summary>
+        public string Code { get; init; }
+        /// <summary>The site refused this device's pass (signed out on the website, pass no longer valid, or banned),
+        /// so the pass on this PC was dropped and the person needs to sign in again.</summary>
+        public bool SignedOut { get; init; }
     }
 
     public static class Canon
@@ -764,11 +772,25 @@ namespace Paidscripts.Funlock
 
         public bool HasPass => File.Exists(Sub("pass.json"));
 
+        /// <summary>Why the site signed this PC out (signed out on the website, pass no longer valid, or banned), or null.
+        /// Cleared by the next sign-in.</summary>
+        public string SignedOutNote => File.Exists(Sub("signed-out.txt")) ? File.ReadAllText(Sub("signed-out.txt"), Encoding.UTF8).Trim() : null;
+
+        /// <summary>The site refused this PC's pass: drop it (licenses stay on disk, but nothing opens without a pass)
+        /// and remember why, so players and the helper can say so.</summary>
+        public void DropPass(string why)
+        {
+            var p = Sub("pass.json");
+            if (File.Exists(p)) File.Delete(p);
+            File.WriteAllText(Sub("signed-out.txt"), why ?? "Please sign in again.", new UTF8Encoding(false));
+            Forget();
+        }
+
         public PassInfo CurrentPass(double? now = null)
         {
             var p = Sub("pass.json");
             if (!File.Exists(p))
-                throw new LockError("Not signed in yet. Sign in with EroScripts once, then it works offline.");
+                throw new LockError(SignedOutNote ?? "Not signed in yet. Sign in with EroScripts once, then it works offline.");
             var body = ReadSigned(p);
             if (body.GetProperty("device").GetString() != DevicePublicHex)
                 throw new LockError("This pass belongs to a different device. Please sign in on this one.");
@@ -794,6 +816,8 @@ namespace Paidscripts.Funlock
             if (el.GetProperty("device").GetString() != DevicePublicHex)
                 throw new LockError("The pass is for a different device.");
             File.WriteAllText(Sub("pass.json"), passJson, new UTF8Encoding(false));
+            var note = Sub("signed-out.txt");
+            if (File.Exists(note)) File.Delete(note);
         }
 
         public void SaveLicense(JsonElement license)
@@ -819,6 +843,7 @@ namespace Paidscripts.Funlock
         {
             var p = Sub("pass.json");
             if (File.Exists(p)) File.Delete(p);
+            if (File.Exists(Sub("signed-out.txt"))) File.Delete(Sub("signed-out.txt"));
             foreach (var f in Directory.GetFiles(Sub("licenses"), "*.json"))
                 File.Delete(f);
             Forget();
@@ -1205,6 +1230,9 @@ namespace Paidscripts.Funlock
         /// <summary>Sorting workflows, tried in order: the first one that takes a script sorts it. Each has its own folder and layout.
         /// When empty, the older single settings above (sort_root, sort_levels, sort_unknown) are the one workflow.</summary>
         [JsonPropertyName("sort_workflows")] public List<SortWorkflow> SortWorkflows { get; set; } = new();
+        /// <summary>The last stop: a folder for what no workflow can sort (no script or video partner, not on Paidscripts,
+        /// no workflow takes it), in subfolders by reason. Empty means those files stay where they are. Used by manual sorts only.</summary>
+        [JsonPropertyName("sort_leftovers")] public string SortLeftovers { get; set; } = "";
 
         /// <summary>The workflows, turning the older single settings into the first one if there are none yet.</summary>
         public List<SortWorkflow> EnsureWorkflows()
@@ -1562,9 +1590,21 @@ namespace Paidscripts.Funlock
                 var text = await res.Content.ReadAsStringAsync(ct);
                 if (!res.IsSuccessStatusCode)
                 {
-                    string msg = null;
+                    string msg = null, code = null;
                     try { msg = JsonDocument.Parse(text).RootElement.GetProperty("error").GetString(); } catch { }
-                    throw new LockError(msg ?? $"The site said {(int)res.StatusCode} {res.ReasonPhrase}.");
+                    try { code = JsonDocument.Parse(text).RootElement.GetProperty("code").GetString(); } catch { }
+                    var status = (int)res.StatusCode;
+                    // The site refused this device's pass: it was signed out on the website, is no longer valid,
+                    // or the account is banned. Treat this PC as signed out (licenses stay, but nothing opens
+                    // without a pass), so players stop and the helper asks to sign in again.
+                    var sentPass = body is IDictionary<string, object> d && d.ContainsKey("pass");
+                    if (sentPass && (status == 401 || (status == 403 && code == "banned")))
+                    {
+                        var note = code == "banned" ? (msg ?? "This account is banned from Paidscripts.") : "This PC was signed out. Please sign in again.";
+                        _data.DropPass(note);
+                        throw new LockError(msg ?? note) { Status = status, Code = code, SignedOut = true };
+                    }
+                    throw new LockError(msg ?? $"The site said {status} {res.ReasonPhrase}.") { Status = status, Code = code };
                 }
                 return text;
             }
@@ -1678,7 +1718,7 @@ namespace Paidscripts.Funlock
                             { ["pass"] = passObj, ["script_id"] = sid, ["item"] = v.GetProperty("item").GetInt32(), ["set"] = set, ["formats"] = LockedFile.ReadableVersions }, ct);
                             result.Files.Add(_data.SaveLocked(file));
                         }
-                        catch (LockError e) { result.Problems.Add($"{v.GetProperty("title").GetString()}: {e.Message}"); }
+                        catch (LockError e) when (!e.SignedOut) { result.Problems.Add($"{v.GetProperty("title").GetString()}: {e.Message}"); }
                     }
                 }
             }
@@ -1965,7 +2005,7 @@ namespace Paidscripts.Funlock
 [JsonObject(MemberSerialization.OptIn)]
 public class PaidscriptsPlugin : PluginBase
 {
-    public const int PluginVersion = 8; // plugin-version: 8
+    public const int PluginVersion = 9; // plugin-version: 9
 
     /// <summary>Empty means the usual place, the same one the Paidscripts Helper uses.</summary>
     [JsonProperty] public string DataFolder { get; set; } = "";

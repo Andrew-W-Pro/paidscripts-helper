@@ -62,6 +62,9 @@ namespace Paidscripts.Funlock
         /// <summary>Sorting workflows, tried in order: the first one that takes a script sorts it. Each has its own folder and layout.
         /// When empty, the older single settings above (sort_root, sort_levels, sort_unknown) are the one workflow.</summary>
         [JsonPropertyName("sort_workflows")] public List<SortWorkflow> SortWorkflows { get; set; } = new();
+        /// <summary>The last stop: a folder for what no workflow can sort (no script or video partner, not on Paidscripts,
+        /// no workflow takes it), in subfolders by reason. Empty means those files stay where they are. Used by manual sorts only.</summary>
+        [JsonPropertyName("sort_leftovers")] public string SortLeftovers { get; set; } = "";
 
         /// <summary>The workflows, turning the older single settings into the first one if there are none yet.</summary>
         public List<SortWorkflow> EnsureWorkflows()

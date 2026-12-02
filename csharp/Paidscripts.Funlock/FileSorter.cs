@@ -63,6 +63,8 @@ namespace Paidscripts.Funlock
     /// <summary>Files that belong together: the scripts and videos sharing one name in one folder.</summary>
     public sealed class SortGroup
     {
+        /// <summary>Set when the group goes to the leftovers folder: the subfolder name (why it had no other home).</summary>
+        public string Leftover;
         public string Folder, Stem;
         public List<string> Scripts = new(), Videos = new();
         public LookupItem Ask;
@@ -196,8 +198,12 @@ namespace Paidscripts.Funlock
         }
 
         public static Task<SortPlan> Plan(IEnumerable<string> files, SharedSettings settings,
-            Func<List<LookupItem>, Task<List<ScriptInfo>>> lookup, Func<string, bool> ready = null) =>
-            Plan(files, settings.EnsureWorkflows(), lookup, ready);
+            Func<List<LookupItem>, Task<List<ScriptInfo>>> lookup, Func<string, bool> ready = null, bool useLeftovers = false) =>
+            Plan(files, settings.EnsureWorkflows(), lookup, ready, useLeftovers ? settings.SortLeftovers : null);
+
+        // Subfolders of the leftovers folder, one per reason.
+        public const string LeftNoScript = "Videos without a script", LeftNoVideo = "Scripts without a video",
+            LeftUnknown = "Not on Paidscripts", LeftNoFlow = "No workflow took it";
 
         /// <summary>Does this workflow take this script? (at least one of its "only" tags, if it has any, and none of its "not" tags)</summary>
         public static bool Takes(SortWorkflow w, ScriptInfo info)
@@ -209,9 +215,27 @@ namespace Paidscripts.Funlock
         /// <summary>Steps 1 to 3: group the files, look every script up (all at once), then work out where each pair goes.
         /// Workflows are tried in order; the first one that takes a script sorts it.</summary>
         public static async Task<SortPlan> Plan(IEnumerable<string> files, List<SortWorkflow> workflows,
-            Func<List<LookupItem>, Task<List<ScriptInfo>>> lookup, Func<string, bool> ready = null)
+            Func<List<LookupItem>, Task<List<ScriptInfo>>> lookup, Func<string, bool> ready = null, string leftovers = null)
         {
             var plan = new SortPlan();
+            if (string.IsNullOrWhiteSpace(leftovers)) leftovers = null;
+
+            // The last stop: with a leftovers folder, a group with no other home goes there (into a subfolder named
+            // for why), script and video together. Without one, or when the name is taken there, it stays put.
+            void NoHome(SortGroup g, string sub, string why, bool waiting = false)
+            {
+                if (leftovers != null)
+                {
+                    var into = Path.Combine(Path.GetFullPath(leftovers), sub);
+                    g.Leftover = sub; g.Target = into;
+                    if (string.Equals(into.TrimEnd('\\', '/'), g.Folder.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) { plan.InPlace.Add(g); return; }
+                    var clash = g.Scripts.Concat(g.Videos).FirstOrDefault(f => File.Exists(Path.Combine(into, Path.GetFileName(f))));
+                    if (clash == null) { plan.Groups.Add(g); return; }
+                    why += $" (A file called {Path.GetFileName(clash)} is already in {into}, so it was not moved there.)";
+                    g.Leftover = null; g.Target = null;
+                }
+                foreach (var f in g.Scripts.Concat(g.Videos)) plan.Left.Add(new SortLeft { Path = f, Reason = why, Waiting = waiting });
+            }
             if (workflows.Count == 0 || workflows.All(w => string.IsNullOrWhiteSpace(w.Root))) throw new LockError("Pick the folder to sort into first.");
 
             // 1. Group by folder and name.
@@ -254,12 +278,12 @@ namespace Paidscripts.Funlock
             {
                 if (g.Scripts.Count == 0)
                 {
-                    foreach (var v in g.Videos) plan.Left.Add(new SortLeft { Path = v, Reason = "No script with the same name next to this video." });
+                    NoHome(g, LeftNoScript, "No script with the same name next to this video.");
                     continue;
                 }
                 if (g.Videos.Count == 0)
                 {
-                    foreach (var s in g.Scripts) plan.Left.Add(new SortLeft { Path = s, Reason = "Its video is not next to it (same name, like " + g.Stem + ".mp4).", Waiting = true });
+                    NoHome(g, LeftNoVideo, "Its video is not next to it (same name, like " + g.Stem + ".mp4).", true);
                     continue;
                 }
                 answers.TryGetValue(g.Ask.Key, out var info);
@@ -267,14 +291,14 @@ namespace Paidscripts.Funlock
                 {
                     var why = info?.Ambiguous == true ? "More than one Paidscripts post has a video with this name, so it is not clear which one this is."
                         : "Paidscripts does not know this script (it may not be on the site, or its name was changed).";
-                    foreach (var f in g.Scripts.Concat(g.Videos)) plan.Left.Add(new SortLeft { Path = f, Reason = why });
+                    NoHome(g, LeftUnknown, why);
                     continue;
                 }
                 g.Info = info;
                 var flow = workflows.FirstOrDefault(w => Takes(w, info));
                 if (flow == null)
                 {
-                    foreach (var f in g.Scripts.Concat(g.Videos)) plan.Left.Add(new SortLeft { Path = f, Reason = "None of your workflows takes this script (check their tags)." });
+                    NoHome(g, LeftNoFlow, "None of your workflows takes this script (check their tags).");
                     continue;
                 }
                 if (string.IsNullOrWhiteSpace(flow.Root))

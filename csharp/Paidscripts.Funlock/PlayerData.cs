@@ -127,11 +127,25 @@ namespace Paidscripts.Funlock
 
         public bool HasPass => File.Exists(Sub("pass.json"));
 
+        /// <summary>Why the site signed this PC out (signed out on the website, pass no longer valid, or banned), or null.
+        /// Cleared by the next sign-in.</summary>
+        public string SignedOutNote => File.Exists(Sub("signed-out.txt")) ? File.ReadAllText(Sub("signed-out.txt"), Encoding.UTF8).Trim() : null;
+
+        /// <summary>The site refused this PC's pass: drop it (licenses stay on disk, but nothing opens without a pass)
+        /// and remember why, so players and the helper can say so.</summary>
+        public void DropPass(string why)
+        {
+            var p = Sub("pass.json");
+            if (File.Exists(p)) File.Delete(p);
+            File.WriteAllText(Sub("signed-out.txt"), why ?? "Please sign in again.", new UTF8Encoding(false));
+            Forget();
+        }
+
         public PassInfo CurrentPass(double? now = null)
         {
             var p = Sub("pass.json");
             if (!File.Exists(p))
-                throw new LockError("Not signed in yet. Sign in with EroScripts once, then it works offline.");
+                throw new LockError(SignedOutNote ?? "Not signed in yet. Sign in with EroScripts once, then it works offline.");
             var body = ReadSigned(p);
             if (body.GetProperty("device").GetString() != DevicePublicHex)
                 throw new LockError("This pass belongs to a different device. Please sign in on this one.");
@@ -157,6 +171,8 @@ namespace Paidscripts.Funlock
             if (el.GetProperty("device").GetString() != DevicePublicHex)
                 throw new LockError("The pass is for a different device.");
             File.WriteAllText(Sub("pass.json"), passJson, new UTF8Encoding(false));
+            var note = Sub("signed-out.txt");
+            if (File.Exists(note)) File.Delete(note);
         }
 
         public void SaveLicense(JsonElement license)
@@ -182,6 +198,7 @@ namespace Paidscripts.Funlock
         {
             var p = Sub("pass.json");
             if (File.Exists(p)) File.Delete(p);
+            if (File.Exists(Sub("signed-out.txt"))) File.Delete(Sub("signed-out.txt"));
             foreach (var f in Directory.GetFiles(Sub("licenses"), "*.json"))
                 File.Delete(f);
             Forget();

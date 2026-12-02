@@ -134,11 +134,11 @@ namespace Paidscripts.Helper
                 var plan = await Task.Run(async () =>
                 {
                     var sample = FileSorter.Sample(FileSorter.FilesIn(folder, true), 12);
-                    return await FileSorter.Plan(sample, flows, items => client.Lookup(items), _ => true);
+                    return await FileSorter.Plan(sample, flows, items => client.Lookup(items), _ => true, _settings.SortLeftovers);
                 });
                 ShowPreview(plan);
             }
-            catch (LockError e) { _previewNote.ForeColor = Theme.Warn; _previewNote.Text = e.Message; }
+            catch (LockError e) { if (e.SignedOut) SignedOutBySite(); _previewNote.ForeColor = Theme.Warn; _previewNote.Text = e.Message; }
             finally { _previewPick.Enabled = true; _previewAgain.Enabled = _previewFolder != null; }
         }
 
@@ -147,10 +147,10 @@ namespace Paidscripts.Helper
             _previewTree.BeginUpdate();
             _previewTree.Nodes.Clear();
             var placed = 0;
-            foreach (var g in plan.Groups.Concat(plan.InPlace).OrderBy(g => g.Workflow?.Name).ThenBy(g => g.Target))
+            foreach (var g in plan.Groups.Concat(plan.InPlace).OrderBy(g => g.Leftover != null).ThenBy(g => g.Workflow?.Name).ThenBy(g => g.Target))
             {
-                var root = g.Workflow.Root;
-                var topText = $"{g.Workflow.Name}:  {root.TrimEnd('\\')}";
+                var root = g.Workflow?.Root ?? _settings.SortLeftovers;
+                var topText = g.Workflow != null ? $"{g.Workflow.Name}:  {root.TrimEnd('\\')}" : $"Last stop (leftovers):  {root.TrimEnd('\\')}";
                 var top = _previewTree.Nodes.Cast<TreeNode>().FirstOrDefault(n => n.Text == topText);
                 if (top == null) { top = _previewTree.Nodes.Add(topText); top.ForeColor = Theme.Muted; }
                 var node = top;

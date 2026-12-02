@@ -16,7 +16,7 @@
 [JsonObject(MemberSerialization.OptIn)]
 public class PaidscriptsPlugin : PluginBase
 {
-    public const int PluginVersion = 8; // plugin-version: 8
+    public const int PluginVersion = 9; // plugin-version: 9
 
     /// <summary>Empty means the usual place, the same one the Paidscripts Helper uses.</summary>
     [JsonProperty] public string DataFolder { get; set; } = "";
